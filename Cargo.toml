@@ -8,13 +8,13 @@ description = "What OpenKumite's pak builders share: the trait OpenKumite calls 
 
 [features]
 # what writes a pak (`builder`); without it, what a game's logic needs
-builder = ["dep:anyhow", "dep:kumite_pak", "dep:ok_converter_common", "dep:serde_json"]
+builder = ["dep:kumite_pak", "dep:ok_converter_common", "dep:serde_json"]
 
 [dependencies]
 glam = { version = "=0.34.3", features = ["bytemuck", "libm", "scalar-math", "serde"] }
 # pinned: a fight must stay the same on every computer
 libm = "=0.2.16"
-anyhow = { version = "1", optional = true }
+anyhow = "1"
 kumite_pak = { path = "../openkumite/crates/kumite_pak", optional = true }
 ok_converter_common = { git = "https://github.com/openkumite/ok_converter_common", branch = "main", default-features = false, features = ["disc"], optional = true }
 serde_json = { version = "1", optional = true }

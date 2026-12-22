@@ -2,11 +2,12 @@
 //! discs and gives them to [`PakBuilder::build`]; what a disc holds and how it becomes a pak is the builder's alone.
 //! It works on every platform: discs, work files and the pak come through traits, never as paths.
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, ensure, Context, Result};
 use ok_converter_common::disc::{Disc, Folder};
 pub use ok_converter_common::io::Vfs;
 use ok_converter_common::io::{Ctx, Entry, Store};
 use std::collections::BTreeMap;
+use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::io::{Seek, Write};
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -117,6 +118,8 @@ impl Job<'_> {
 /// files writes into [`Job::work`].
 pub struct Pak<'a> {
     writer: Mutex<kumite_pak::Writer<&'a mut dyn Out>>,
+    /// Each file in it, with a hash of its data.
+    names: Mutex<BTreeMap<String, u64>>,
     job: &'a Job<'a>,
 }
 
@@ -125,10 +128,14 @@ impl<'a> Pak<'a> {
     pub fn new(manifest: &str, logic: &[u8], job: &'a Job<'a>, out: &'a mut dyn Out) -> Result<Self> {
         job.go()?;
         let writer = kumite_pak::Writer::new(out, &serde_json::from_str(manifest)?, logic)?;
-        Ok(Self { writer: Mutex::new(writer), job })
+        Ok(Self { writer: Mutex::new(writer), names: Mutex::default(), job })
+    }
+    fn names(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, u64>> {
+        self.names.lock().unwrap_or_else(PoisonError::into_inner)
     }
     /// The pak is readable only after this.
     pub fn finish(self) -> Result<()> {
+        self.job.go()?;
         let out = self.writer.into_inner().unwrap_or_else(PoisonError::into_inner).finish()?;
         Ok(out.flush()?)
     }
@@ -137,19 +144,54 @@ impl<'a> Pak<'a> {
 impl Vfs for Pak<'_> {
     fn write(&self, path: &str, data: &[u8]) -> Result<()> {
         self.job.go()?;
-        self.writer.lock().unwrap_or_else(PoisonError::into_inner).add(&format!("assets/{path}"), data)
+        let hash = BuildHasherDefault::<DefaultHasher>::default().hash_one(data);
+        // (a converter may write the same file again; a pak's file cannot change)
+        if let Some(there) = self.names().get(path) {
+            ensure!(*there == hash, "{path} is written twice with different data");
+            return Ok(());
+        }
+        self.writer.lock().unwrap_or_else(PoisonError::into_inner).add(&format!("assets/{path}"), data)?;
+        self.names().insert(path.into(), hash);
+        Ok(())
     }
     fn read(&self, path: &str) -> Result<Vec<u8>> {
         bail!("{path} is in the pak already: it cannot be read back")
     }
-    fn exists(&self, _: &str) -> bool {
-        false
+    /// Whether this file is in it.
+    fn exists(&self, path: &str) -> bool {
+        self.names().contains_key(path)
     }
     fn list(&self, _: &str) -> Result<Vec<Entry>> {
         Ok(Vec::new())
     }
     fn remove_all(&self, path: &str) -> Result<()> {
-        bail!("{path} cannot be taken out of the pak")
+        // (a converter empties its folder first)
+        ensure!(self.names().is_empty(), "{path} cannot be taken out of the pak");
+        Ok(())
+    }
+}
+
+/// A converter's folder whose files go elsewhere under other names, or (None) nowhere.
+pub struct Renamed<'a> {
+    pub to: &'a dyn Vfs,
+    pub name: &'a (dyn Fn(&str) -> Option<String> + Sync),
+}
+
+impl Vfs for Renamed<'_> {
+    fn write(&self, path: &str, data: &[u8]) -> Result<()> {
+        (self.name)(path).map_or(Ok(()), |name| self.to.write(&name, data))
+    }
+    fn read(&self, path: &str) -> Result<Vec<u8>> {
+        self.to.read(&(self.name)(path).with_context(|| format!("{path} was left out"))?)
+    }
+    fn exists(&self, path: &str) -> bool {
+        (self.name)(path).is_some_and(|name| self.to.exists(&name))
+    }
+    fn list(&self, dir: &str) -> Result<Vec<Entry>> {
+        (self.name)(dir).map_or(Ok(Vec::new()), |name| self.to.list(&name))
+    }
+    fn remove_all(&self, path: &str) -> Result<()> {
+        (self.name)(path).map_or(Ok(()), |name| self.to.remove_all(&name))
     }
 }
 
@@ -170,13 +212,24 @@ mod tests {
         let pak = Pak::new(MANIFEST, b"\0asm\x01\0\0\0", &job, &mut out).unwrap();
         pak.write("a/b.png", b"x").unwrap();
         assert!(pak.write("../b", b"x").is_err());
+        pak.write("a/b.png", b"x").unwrap();
+        assert!(pak.write("a/b.png", b"y").is_err());
+        assert!(pak.exists("a/b.png") && !pak.exists("../b") && pak.remove_all("a").is_err());
+        let renamed = Renamed { to: &pak, name: &|p| p.strip_prefix("in/").map(|p| format!("a/{p}")) };
+        renamed.write("in/c", b"c").unwrap();
+        renamed.write("list.json", b"{}").unwrap();
+        assert!(renamed.exists("in/c") && !renamed.exists("list.json"));
         stop.store(true, Ordering::Relaxed);
         assert_eq!(pak.write("c", b"x").unwrap_err().to_string(), CANCELLED);
+        assert!(pak.finish().is_err());
+        stop.store(false, Ordering::Relaxed);
+        let mut out = Cursor::new(Vec::new());
+        let pak = Pak::new(MANIFEST, b"\0asm\x01\0\0\0", &job, &mut out).unwrap();
+        pak.write("a/b.png", b"x").unwrap();
         pak.finish().unwrap();
         let mut pak = kumite_pak::Pak::open(out).unwrap();
         assert_eq!(pak.manifest().id, "demo");
         assert_eq!(pak.read("assets/a/b.png").unwrap(), b"x");
-        assert!(!pak.exists("assets/c"));
         assert!(job.disc(&Sources::new(), "demo").is_err());
     }
 }

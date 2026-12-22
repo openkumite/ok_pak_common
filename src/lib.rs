@@ -4,6 +4,8 @@ pub mod builder;
 #[cfg(feature = "builder")]
 pub mod cli;
 pub mod detmath;
+/// Two-bone limbs: a foot or a hand to its place.
+pub mod ik;
 pub mod input;
 /// How fighters of two games meet in one match.
 pub mod versus;
