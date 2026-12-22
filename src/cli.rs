@@ -1,34 +1,31 @@
 //! The command line every pak builder has.
 
-use crate::builder::{Files, Game, Input, Job, Kind, PakBuilder, Source, Sources};
+use crate::builder::{Files, Game, Input, InputKind, Job, PakBuilder, Source, Sources};
 use anyhow::{bail, ensure, Context, Result};
 use ok_converter_common::disc::{StdFolder, TempStore};
 use ok_converter_common::io::{print_line, StdFs, Store};
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::atomic::AtomicU64;
 use std::sync::Arc;
 
 impl Files {
     /// The copy at `path` on this computer.
-    pub fn at(path: &Path, kind: Kind) -> Result<Self> {
+    pub fn at(path: &Path, kind: InputKind) -> Result<Self> {
         ensure!(path.exists(), "there is nothing at {}", path.display());
-        if path.is_dir() && kind == Kind::Folder {
+        if path.is_dir() && kind == InputKind::Folder {
             return Ok(Self::Folder(Box::new(StdFs(path.into()))));
         }
-        let (folder, name) = if path.is_dir() {
-            let folder = StdFolder(path.into());
-            let name = ok_converter_common::disc::main_image(&folder).with_context(|| format!("there is no disc image in {}", path.display()))?;
-            (folder, name)
-        } else {
-            let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
-            (StdFolder(dir.into()), path.file_name().unwrap_or_default().to_string_lossy().into_owned())
-        };
-        Ok(Self::Image { folder: Box::new(folder), name })
+        if path.is_dir() {
+            return Self::image(Box::new(StdFolder(path.into()))).with_context(|| path.display().to_string());
+        }
+        let dir = path.parent().filter(|d| !d.as_os_str().is_empty()).unwrap_or(Path::new("."));
+        Ok(Self::Image { folder: Box::new(StdFolder(dir.into())), name: path.file_name().unwrap_or_default().to_string_lossy().into_owned() })
     }
 }
 
 /// Build the pak file `out`, whole or not at all: one cut short never takes the place of a good one.
-pub fn build_file(builder: &dyn PakBuilder, game: &str, from: &Sources, out: &Path, log: &(dyn Fn(&str) + Sync), cancelled: &(dyn Fn() -> bool + Sync)) -> Result<()> {
+pub fn build_file(builder: &dyn PakBuilder, game: &str, from: &Sources, out: &Path, log: &(dyn Fn(&str) + Sync), cancelled: &(dyn Fn() -> bool + Sync), written: &AtomicU64) -> Result<()> {
     let (part, work) = (out.with_extension("part"), out.with_extension("work"));
     std::fs::create_dir(&work).with_context(|| format!("cannot make {}", work.display()))?;
     let made = (|| {
@@ -36,7 +33,7 @@ pub fn build_file(builder: &dyn PakBuilder, game: &str, from: &Sources, out: &Pa
         let files = StdFs(work.join("files"));
         let jobs = std::thread::available_parallelism().map_or(1, |n| n.get());
         let mut file = BufWriter::new(std::fs::File::create(&part).with_context(|| part.display().to_string())?);
-        builder.build(game, from, &Job { log, cancelled, work: &files, scratch: &scratch, jobs }, &mut file)?;
+        builder.build(game, from, &Job { log, cancelled, work: &files, scratch: &scratch, jobs, written }, &mut file)?;
         file.flush()?;
         file.get_ref().sync_all()?;
         drop(file);
@@ -47,6 +44,11 @@ pub fn build_file(builder: &dyn PakBuilder, game: &str, from: &Sources, out: &Pa
         let _ = std::fs::remove_file(&part);
     }
     made
+}
+
+/// About how much making the pak writes: each copy's [`Input::bytes`] without the parts left out.
+fn expected(game: &Game, from: &Sources) -> u64 {
+    game.inputs.iter().filter_map(|i| Some(i.written(&from.get(i.id)?.skip))).sum()
 }
 
 fn usage(games: &[Game]) -> String {
@@ -93,25 +95,27 @@ pub fn main(builder: &dyn PakBuilder) -> Result<()> {
         print_line(&usage(builder.games()));
         return Ok(());
     };
-    let game = builder.games().iter().find(|g| g.id == game).with_context(|| format!("no game {game}\n{}", usage(builder.games())))?;
-    build_file(builder, game.id, &sources(game, rest)?, Path::new(out), &print_line, &|| false)?;
-    print_line(out);
+    let game = crate::builder::game(builder.games(), game).with_context(|| usage(builder.games()))?;
+    let (from, written) = (sources(game, rest)?, AtomicU64::new(0));
+    build_file(builder, game.id, &from, Path::new(out), &print_line, &|| false, &written)?;
+    print_line(&format!("{out}: wrote {} MB, expected about {} MB", written.into_inner() / 1_000_000, expected(game, &from) / 1_000_000));
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::builder::{Out, Pak, Part};
+    use crate::builder::{game, Out, Pak, Part};
 
     struct Demo;
-    const DISC: Input = Input { id: "disc", name: "Demo disc", about: "", choose: "", required: true, kind: Kind::Image, optional: &[Part { id: "music", name: "MUSIC", bytes: 1 }] };
+    const DISC: Input =
+        Input { id: "disc", name: "Demo disc", about: "", choose: "", required: true, kind: InputKind::Image, types: &[], bytes: 1, optional: &[Part { id: "music", name: "MUSIC", bytes: 1 }] };
     impl PakBuilder for Demo {
         fn games(&self) -> &'static [Game] {
-            &[Game { id: "demo", name: "Demo", stage: None, inputs: &[DISC, Input { id: "maps", required: false, kind: Kind::Folder, optional: &[], ..DISC }] }]
+            &[Game { id: "demo", name: "Demo", version: "1", stage: None, inputs: &[DISC, Input { id: "maps", required: false, kind: InputKind::Folder, optional: &[], ..DISC }] }]
         }
-        fn build(&self, _: &str, from: &Sources, job: &Job, out: &mut dyn Out) -> Result<()> {
-            let pak = Pak::new(r#"{"format":1,"id":"demo","name":"Demo","version":"1","api":1}"#, b"\0asm\x01\0\0\0", job, out)?;
+        fn build(&self, id: &str, from: &Sources, job: &Job, out: &mut dyn Out) -> Result<()> {
+            let pak = Pak::new(game(self.games(), id)?, b"\0asm\x01\0\0\0", job, out)?;
             job.work.write("half", b"x")?;
             ensure!(from["disc"].skip.is_empty(), "stopped half way");
             pak.finish()
@@ -126,7 +130,7 @@ mod tests {
         std::fs::write(&disc, b"").unwrap();
         let make = |more: &[&str]| {
             let args: Vec<String> = ["--disc", disc.to_str().unwrap()].iter().chain(more).map(|a| a.to_string()).collect();
-            build_file(&Demo, "demo", &sources(&Demo.games()[0], &args)?, &out, &|_| {}, &|| false)
+            build_file(&Demo, "demo", &sources(&Demo.games()[0], &args)?, &out, &|_| {}, &|| false, &AtomicU64::new(0))
         };
         make(&[]).unwrap();
         let good = std::fs::read(&out).unwrap();

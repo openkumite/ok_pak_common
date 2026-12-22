@@ -1,0 +1,48 @@
+[package]
+name = "ok_pak_common-fuzz"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+ok_pak_assets = { path = "../assets" }
+serde_json = "1"
+
+# (its own workspace: built with nightly and the sanitizer)
+[workspace]
+
+[profile.release]
+debug = 1
+
+[[bin]]
+name = "avi"
+path = "fuzz_targets/avi.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "glb_character"
+path = "fuzz_targets/glb_character.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "glb_stage"
+path = "fuzz_targets/glb_stage.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "glb_parts"
+path = "fuzz_targets/glb_parts.rs"
+test = false
+doc = false
+bench = false

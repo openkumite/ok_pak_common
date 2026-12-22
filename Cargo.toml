@@ -19,10 +19,17 @@ kumite_pak = { path = "../openkumite/crates/kumite_pak", optional = true }
 ok_converter_common = { git = "https://github.com/openkumite/ok_converter_common", branch = "main", default-features = false, features = ["disc"], optional = true }
 serde_json = { version = "1", optional = true }
 
-[lints.rust]
+[lints]
+workspace = true
+
+[workspace]
+members = ["assets"]
+exclude = ["fuzz"]
+
+[workspace.lints.rust]
 unsafe_code = "deny"
 
-[lints.clippy]
+[workspace.lints.clippy]
 unwrap_used = "warn"
 expect_used = "warn"
 panic = "warn"
