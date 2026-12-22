@@ -5,7 +5,7 @@
 use anyhow::{bail, ensure, Context, Result};
 use ok_converter_common::disc::{Disc, Folder};
 pub use ok_converter_common::io::Vfs;
-use ok_converter_common::io::{Ctx, Entry, Store};
+use ok_converter_common::io::{join, Ctx, Entry, Store, Sub};
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
 use std::io::{Seek, Write};
@@ -112,6 +112,39 @@ impl Job<'_> {
     pub fn ctx<'b>(&'b self, out: &'b dyn Vfs) -> Ctx<'b> {
         Ctx { out, log: self.log, jobs: self.jobs }
     }
+    /// A folder of [`Self::work`], for the files a converter reads again; it stops when the player does.
+    pub fn folder<'b>(&'b self, name: &str) -> Work<'b> {
+        Work { files: Sub { inner: self.work, prefix: name.into() }, job: self }
+    }
+}
+
+/// [`Job::folder`].
+pub struct Work<'a> {
+    files: Sub<'a>,
+    job: &'a Job<'a>,
+}
+
+impl Vfs for Work<'_> {
+    fn read(&self, path: &str) -> Result<Vec<u8>> {
+        self.job.go()?;
+        self.files.read(path)
+    }
+    fn write(&self, path: &str, data: &[u8]) -> Result<()> {
+        self.job.go()?;
+        self.files.write(path, data)
+    }
+    fn exists(&self, path: &str) -> bool {
+        self.files.exists(path)
+    }
+    fn list(&self, dir: &str) -> Result<Vec<Entry>> {
+        self.files.list(dir)
+    }
+    fn remove_all(&self, path: &str) -> Result<()> {
+        self.files.remove_all(path)
+    }
+    fn size(&self, path: &str) -> Result<u64> {
+        self.files.size(path)
+    }
 }
 
 /// A pak being written, as the folder a converter writes into. It cannot be read back: a converter that reads its own
@@ -132,6 +165,25 @@ impl<'a> Pak<'a> {
     }
     fn names(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, u64>> {
         self.names.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Move the files of a work folder in, but those the pak has already: of folders laid over each other, the top one
+    /// first. (moved: both at once would take twice the pak's size)
+    pub fn take(&self, from: &dyn Vfs) -> Result<()> {
+        let mut dirs = vec![String::new()];
+        while let Some(dir) = dirs.pop() {
+            for entry in from.list(&dir)? {
+                let path = join(&dir, &entry.name);
+                if entry.is_dir {
+                    dirs.push(path);
+                } else {
+                    if !self.exists(&path) {
+                        self.write(&path, &from.read(&path)?)?;
+                    }
+                    from.remove_all(&path)?;
+                }
+            }
+        }
+        Ok(())
     }
     /// The pak is readable only after this.
     pub fn finish(self) -> Result<()> {
@@ -165,8 +217,9 @@ impl Vfs for Pak<'_> {
         Ok(Vec::new())
     }
     fn remove_all(&self, path: &str) -> Result<()> {
-        // (a converter empties its folder first)
-        ensure!(self.names().is_empty(), "{path} cannot be taken out of the pak");
+        // (a converter empties its folder first: nothing of it is here yet)
+        let there = |name: &String| path.is_empty() || name.strip_prefix(path).is_some_and(|rest| rest.is_empty() || rest.starts_with('/'));
+        ensure!(!self.names().keys().any(there), "{path} cannot be taken out of the pak");
         Ok(())
     }
 }
@@ -204,6 +257,30 @@ mod tests {
     const MANIFEST: &str = r#"{"format":1,"id":"demo","name":"Demo","version":"1","api":1}"#;
 
     #[test]
+    fn of_two_folders_with_a_file_the_first_gives_it() {
+        let dir = std::env::temp_dir().join(format!("ok_pak_take_{}", std::process::id()));
+        let work = ok_converter_common::io::StdFs(dir.clone());
+        let stop = AtomicBool::new(false);
+        let job = Job { log: &|_| {}, cancelled: &|| stop.load(Ordering::Relaxed), work: &work, scratch: &|| bail!("no archive here"), jobs: 1 };
+        let (over, under) = (job.folder("over"), job.folder("under"));
+        over.write("a/x", b"over").unwrap();
+        under.write("a/x", b"under").unwrap();
+        under.write("b", b"under").unwrap();
+        let mut out = Cursor::new(Vec::new());
+        let pak = Pak::new(MANIFEST, b"\0asm\x01\0\0\0", &job, &mut out).unwrap();
+        pak.take(&over).unwrap();
+        pak.take(&under).unwrap();
+        pak.finish().unwrap();
+        assert!(!work.exists("over/a/x") && !work.exists("under/b"));
+        stop.store(true, Ordering::Relaxed);
+        assert!(under.write("c", b"").is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+        let mut pak = kumite_pak::Pak::open(out).unwrap();
+        assert_eq!(pak.read("assets/a/x").unwrap(), b"over");
+        assert_eq!(pak.read("assets/b").unwrap(), b"under");
+    }
+
+    #[test]
     fn what_a_converter_writes_is_the_paks_assets_until_the_player_stops_it() {
         let stop = AtomicBool::new(false);
         let work = ok_converter_common::io::StdFs("nowhere".into());
@@ -214,7 +291,8 @@ mod tests {
         assert!(pak.write("../b", b"x").is_err());
         pak.write("a/b.png", b"x").unwrap();
         assert!(pak.write("a/b.png", b"y").is_err());
-        assert!(pak.exists("a/b.png") && !pak.exists("../b") && pak.remove_all("a").is_err());
+        assert!(pak.exists("a/b.png") && !pak.exists("../b") && pak.remove_all("a").is_err() && pak.remove_all("").is_err());
+        pak.remove_all("a/b").unwrap();
         let renamed = Renamed { to: &pak, name: &|p| p.strip_prefix("in/").map(|p| format!("a/{p}")) };
         renamed.write("in/c", b"c").unwrap();
         renamed.write("list.json", b"{}").unwrap();

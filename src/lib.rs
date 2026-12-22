@@ -8,4 +8,5 @@ pub mod detmath;
 pub mod ik;
 pub mod input;
 /// How fighters of two games meet in one match.
+pub mod rig;
 pub mod versus;
