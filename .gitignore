@@ -1,0 +1,7 @@
+/target/
+/out/
+*.cue
+*.iso
+*.chd
+.DS_Store
+*.pak
