@@ -1,6 +1,7 @@
 //! The command line every pak builder has.
 
 use crate::builder::{Files, Game, Input, InputKind, Job, PakBuilder, Source, Sources};
+use crate::module::{Manifest, API};
 use anyhow::{bail, ensure, Context, Result};
 use ok_converter_common::disc::{StdFolder, TempStore};
 use ok_converter_common::io::{print_line, StdFs, Store};
@@ -91,6 +92,14 @@ fn sources(game: &Game, args: &[String]) -> Result<Sources> {
 /// The whole program.
 pub fn main(builder: &dyn PakBuilder) -> Result<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [option, wasm, id, version, out] = &args[..]
+        && option == "--module"
+    {
+        let manifest = Manifest { api: API, id: id.clone(), version: version.clone(), games: builder.games().to_vec() };
+        let file = std::fs::File::create(out).with_context(|| out.clone())?;
+        kumite_pak::builder::write(BufWriter::new(file), &serde_json::to_vec_pretty(&manifest)?, &std::fs::read(wasm).with_context(|| wasm.clone())?)?.flush()?;
+        return Ok(());
+    }
     let [game, out, rest @ ..] = &args[..] else {
         print_line(&usage(builder.games()));
         return Ok(());
@@ -112,7 +121,10 @@ mod tests {
         Input { id: "disc", name: "Demo disc", about: "", choose: "", required: true, kind: InputKind::Image, types: &[], bytes: 1, optional: &[Part { id: "music", name: "MUSIC", bytes: 1 }] };
     impl PakBuilder for Demo {
         fn games(&self) -> &'static [Game] {
-            &[Game { id: "demo", name: "Demo", version: "1", stage: None, inputs: &[DISC, Input { id: "maps", required: false, kind: InputKind::Folder, optional: &[], ..DISC }] }]
+            &[Game { id: "demo", name: "Demo", version: "1", data: 0, stage: None, inputs: &[DISC, Input { id: "maps", required: false, kind: InputKind::Folder, optional: &[], ..DISC }] }]
+        }
+        fn logic(&self) -> &'static [u8] {
+            b"\0asm\x01\0\0\0"
         }
         fn build(&self, id: &str, from: &Sources, job: &Job, out: &mut dyn Out) -> Result<()> {
             let pak = Pak::new(game(self.games(), id)?, b"\0asm\x01\0\0\0", job, out)?;

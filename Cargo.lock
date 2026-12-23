@@ -640,7 +640,7 @@ checksum = "e2db585e1d738fc771bf08a151420d3ed193d9d895a36df7f6f8a9456b911ddc"
 
 [[package]]
 name = "kumite_assets"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -654,7 +654,7 @@ dependencies = [
 
 [[package]]
 name = "kumite_fs"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "wasm-bindgen",
  "web-sys",
@@ -662,7 +662,7 @@ dependencies = [
 
 [[package]]
 name = "kumite_pak"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "serde",
@@ -672,7 +672,7 @@ dependencies = [
 
 [[package]]
 name = "kumite_render"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "anyhow",
  "bytemuck",
@@ -687,7 +687,7 @@ dependencies = [
 
 [[package]]
 name = "kumite_view"
-version = "0.11.0"
+version = "0.12.0"
 dependencies = [
  "bytemuck",
  "glam",
@@ -994,7 +994,7 @@ dependencies = [
 [[package]]
 name = "ok_converter_common"
 version = "0.3.0"
-source = "git+https://github.com/openkumite/ok_converter_common?branch=main#da0edae4bc5250e3b93704973f1104d3388a575a"
+source = "git+https://github.com/openkumite/ok_converter_common?branch=main#cc19c359461c9eb16e184420af8bfdf9e65a637e"
 dependencies = [
  "anyhow",
  "chd",
@@ -1038,6 +1038,7 @@ dependencies = [
  "kumite_pak",
  "libm",
  "ok_converter_common",
+ "serde",
  "serde_json",
 ]
 
