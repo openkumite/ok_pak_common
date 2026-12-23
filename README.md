@@ -15,5 +15,4 @@ A game's `version` and `data` say what becomes of paks made before:
 - its logic changed: raise `version`. OpenKumite offers the update and gives the pak the new logic, without the disc.
 - the logic needs resources older paks lack: raise `version` and `data`. The pak is made again from the disc.
 
-OpenKumite's package manager offers the builders of the repositories in `builders.json`. A builder's release puts the
-module on its branch `dist` too (`publish.sh`), by its SHA-256, with an index of the versions.
+OpenKumite's package manager offers the builders of the repositories in `builders.json`, from their GitHub releases.

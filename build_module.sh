@@ -8,6 +8,7 @@ name=$(basename "$PWD" | sed 's/^ok_//; s/_pak_builder$//')
 target=${CARGO_TARGET_DIR:-$PWD/target}
 version=$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -1)
 rustup target add wasm32-wasip1 >/dev/null 2>&1 || true
+sh build_logic.sh
 # (no path of this computer in what is published; every browser with SIMD, all since 2021)
 # shellcheck disable=SC2086 # CARGO_ARGS: several
 CARGO_ENCODED_RUSTFLAGS="--remap-path-prefix=$HOME=~$(printf '\037')-Ctarget-feature=+simd128" \
