@@ -1,7 +1,7 @@
 # What every pak builder's own workflow (.github/workflows/ci.yml there) calls: its checks, and its module for
 # OpenKumite, NAME.builder. For a tag vX.Y.Z, equal to Cargo.toml's version, the module is published as a release.
 # A module holds the converters and the game's logic, no data of any game: a pak is made on the player's own device.
-# The builder's siblings.txt names the commits of the projects it reads beside itself.
+# The projects it reads beside itself are taken as they are on their main branches.
 name: builder
 
 on:
@@ -31,12 +31,14 @@ jobs:
           [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml's version is $v"; exit 1; }
       - name: The projects beside this one
         run: |
-          while read -r name commit; do
-            git init -q "../$name"
-            git -C "../$name" fetch -q --depth 1 "https://github.com/openkumite/$name" "$commit"
-            git -C "../$name" checkout -q FETCH_HEAD
-            echo "$name $commit"
-          done < siblings.txt
+          # (those its Cargo.toml names by their folders, then those that these name)
+          cd ..
+          while new=$(grep -ohE '\.\./(openkumite|ok_[a-z0-9_]+)' */Cargo.toml */*/Cargo.toml | cut -c4- | sort -u | while read -r name; do [ -e "$name" ] || echo "$name"; done) && [ -n "$new" ]; do
+            for name in $new; do
+              git clone -q --depth 1 "https://github.com/openkumite/$name"
+              echo "$name $(git -C "$name" rev-parse HEAD)"
+            done
+          done
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-wasip1
@@ -76,8 +78,9 @@ jobs:
         run: |
           file=$(basename dist/*.builder)
           cat > notes.md <<EOF
-          Download \`$file\` and add it in [OpenKumite](https://github.com/openkumite/openkumite): GAME DATA, GAME PAKS,
-          ADD A PAK OR BUILDER. Then choose your own copy of the game, and the pak is made on your device.
+          [OpenKumite](https://github.com/openkumite/openkumite) downloads it itself: GAME DATA, PAK BUILDERS. Or download
+          \`$file\` and add it there with ADD ONE FROM A FILE. Then choose your own copy of the game, and the pak is
+          made on your device.
 
           It is one file for every platform and holds no data of any game.
           EOF
