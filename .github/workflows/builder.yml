@@ -1,0 +1,85 @@
+# What every pak builder's own workflow (.github/workflows/ci.yml there) calls: its checks, and its module for
+# OpenKumite, NAME.builder. For a tag vX.Y.Z, equal to Cargo.toml's version, the module is published as a release.
+# A module holds the converters and the game's logic, no data of any game: a pak is made on the player's own device.
+# The builder's siblings.txt names the commits of the projects it reads beside itself.
+name: builder
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  REPO: ${{ github.event.repository.name }}
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    defaults:
+      run:
+        working-directory: ${{ github.event.repository.name }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          path: ${{ github.event.repository.name }}
+      - name: The tag is Cargo.toml's version
+        if: github.ref_type == 'tag'
+        run: |
+          v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
+          [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml's version is $v"; exit 1; }
+      - name: The projects beside this one
+        run: |
+          while read -r name commit; do
+            git init -q "../$name"
+            git -C "../$name" fetch -q --depth 1 "https://github.com/openkumite/$name" "$commit"
+            git -C "../$name" checkout -q FETCH_HEAD
+            echo "$name $commit"
+          done < siblings.txt
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-wasip1
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ github.event.repository.name }}
+      - name: Native libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libasound2-dev libudev-dev
+      - run: sh check.sh
+      - name: The module
+        run: |
+          CARGO_ARGS=--locked sh ../ok_pak_common/build_module.sh . ../dist
+          cd ../dist && sha256sum -- *.builder | tee SHA256SUMS
+      - uses: actions/upload-artifact@v7
+        with:
+          name: builder
+          path: dist
+
+  release:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: builder
+          path: dist
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          file=$(basename dist/*.builder)
+          cat > notes.md <<EOF
+          Download \`$file\` and add it in [OpenKumite](https://github.com/openkumite/openkumite): GAME DATA, GAME PAKS,
+          ADD A PAK OR BUILDER. Then choose your own copy of the game, and the pak is made on your device.
+
+          It is one file for every platform and holds no data of any game.
+          EOF
+          pre=""; [[ "$GITHUB_REF_NAME" == *-* ]] && pre="--prerelease"
+          gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "${file%.builder} $GITHUB_REF_NAME" --notes-file notes.md --generate-notes $pre
