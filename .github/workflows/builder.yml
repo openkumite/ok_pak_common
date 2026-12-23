@@ -1,5 +1,7 @@
 # What every pak builder's own workflow (.github/workflows/ci.yml there) calls: its checks, and its module for
-# OpenKumite, NAME.builder. For a tag vX.Y.Z, equal to Cargo.toml's version, the module is published as a release.
+# OpenKumite, NAME.builder. For a tag vX.Y.Z, equal to Cargo.toml's version, the module is published as a release, and
+# on the builder's branch `dist`, where OpenKumite's package manager finds it (publish.sh; builders.json names the
+# repositories).
 # A module holds the converters and the game's logic, no data of any game: a pak is made on the player's own device.
 # The builder's siblings.txt names the commits of the projects it reads beside itself.
 name: builder
@@ -76,10 +78,31 @@ jobs:
         run: |
           file=$(basename dist/*.builder)
           cat > notes.md <<EOF
-          Download \`$file\` and add it in [OpenKumite](https://github.com/openkumite/openkumite): GAME DATA, GAME PAKS,
-          ADD A PAK OR BUILDER. Then choose your own copy of the game, and the pak is made on your device.
+          [OpenKumite](https://github.com/openkumite/openkumite) downloads it itself: GAME DATA, PAK BUILDERS. Or download
+          \`$file\` and add it there with ADD ONE FROM A FILE. Then choose your own copy of the game, and the pak is
+          made on your device.
 
           It is one file for every platform and holds no data of any game.
           EOF
           pre=""; [[ "$GITHUB_REF_NAME" == *-* ]] && pre="--prerelease"
           gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --title "${file%.builder} $GITHUB_REF_NAME" --notes-file notes.md --generate-notes $pre
+      - uses: actions/checkout@v7
+        with:
+          repository: openkumite/ok_pak_common
+          path: common
+      - uses: actions/checkout@v7
+        with:
+          path: published
+      - name: For the package manager
+        run: |
+          cd published
+          if git fetch -q --depth 1 origin dist; then
+            git checkout -q -B dist FETCH_HEAD
+          else
+            git checkout -q --orphan dist && git rm -rfq .
+          fi
+          sh ../common/publish.sh ../dist/*.builder .
+          git add -A
+          git diff --cached --quiet && exit 0
+          git -c user.name=github-actions -c user.email=41898282+github-actions[bot]@users.noreply.github.com commit -qm "$GITHUB_REF_NAME"
+          git push -q origin dist

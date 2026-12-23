@@ -1,0 +1,11 @@
+{
+  "builders": [
+    "openkumite/ok_bloody_roar_pak_builder",
+    "openkumite/ok_crossfight_pak_builder",
+    "openkumite/ok_doa2_pak_builder",
+    "openkumite/ok_soulcalibur2_pak_builder",
+    "openkumite/ok_tekken_pak_builder",
+    "openkumite/ok_tobal2_pak_builder",
+    "openkumite/ok_vf4_pak_builder"
+  ]
+}
