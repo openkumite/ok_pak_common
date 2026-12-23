@@ -6,42 +6,74 @@ use anyhow::{bail, ensure, Context, Result};
 use ok_converter_common::disc::{is_archive, main_image, Disc, Folder};
 pub use ok_converter_common::io::Vfs;
 use ok_converter_common::io::{join, Ctx, Entry, Store, Sub};
+use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::BTreeMap;
 use std::hash::{BuildHasher, BuildHasherDefault, DefaultHasher};
-use std::io::{Seek, Write};
+use std::io::{Read, Seek, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+fn text<'de, D: Deserializer<'de>>(d: D) -> Result<Text, D::Error> {
+    Ok(String::deserialize(d)?.leak())
+}
+fn stage<'de, D: Deserializer<'de>>(d: D) -> Result<Option<Text>, D::Error> {
+    Ok(Option::<String>::deserialize(d)?.map(|s| &*s.leak()))
+}
+fn list<'de, D: Deserializer<'de>, T: Deserialize<'de>>(d: D) -> Result<&'static [T], D::Error> {
+    Ok(Vec::deserialize(d)?.leak())
+}
+fn types<'de, D: Deserializer<'de>>(d: D) -> Result<&'static [Text], D::Error> {
+    Ok(Vec::<String>::deserialize(d)?.into_iter().map(|s| &*s.leak()).collect::<Vec<_>>().leak())
+}
+
+/// A text of the program's; one read from a builder's file is kept for good. (a name of its own: serde would borrow a
+/// plain `&str` from the file)
+pub type Text = &'static str;
+
 /// A game a builder can make a pak of.
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Game {
     /// The pak's id.
-    pub id: &'static str,
-    pub name: &'static str,
+    #[serde(deserialize_with = "text")]
+    pub id: Text,
+    #[serde(deserialize_with = "text")]
+    pub name: Text,
     /// The pak's version: one kept from an older version still plays, without what is new since.
-    pub version: &'static str,
+    #[serde(deserialize_with = "text")]
+    pub version: Text,
+    /// The version of the pak's resources, raised when the game's logic needs others than it did. An older pak of the
+    /// same one takes new logic without the disc ([`update`]); any other is made again.
+    pub data: u32,
     /// How far it is, for players: "ALPHA".
-    pub stage: Option<&'static str>,
+    #[serde(deserialize_with = "stage")]
+    pub stage: Option<Text>,
     /// What the player's own copies are needed of, the game's own disc first.
+    #[serde(deserialize_with = "list")]
     pub inputs: &'static [Input],
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Input {
     /// The same copy has the same id in every game that takes it.
-    pub id: &'static str,
-    pub name: &'static str,
+    #[serde(deserialize_with = "text")]
+    pub id: Text,
+    #[serde(deserialize_with = "text")]
+    pub name: Text,
     /// Which edition, and what it brings.
-    pub about: &'static str,
+    #[serde(deserialize_with = "text")]
+    pub about: Text,
     /// What to choose: "Choose its disc image: ..."
-    pub choose: &'static str,
+    #[serde(deserialize_with = "text")]
+    pub choose: Text,
     pub required: bool,
     pub kind: InputKind,
     /// The extensions of the files it reads; none: every kind of disc image.
-    pub types: &'static [&'static str],
+    #[serde(deserialize_with = "types")]
+    pub types: &'static [Text],
     /// About how much is written for it, for the space it needs and how far a job is.
     pub bytes: u64,
     /// What the player may leave out of it.
+    #[serde(deserialize_with = "list")]
     pub optional: &'static [Part],
 }
 
@@ -62,7 +94,7 @@ impl Input {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum InputKind {
     /// One file, with those it names beside it.
     Image,
@@ -70,10 +102,12 @@ pub enum InputKind {
     Folder,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
 pub struct Part {
-    pub id: &'static str,
-    pub name: &'static str,
+    #[serde(deserialize_with = "text")]
+    pub id: Text,
+    #[serde(deserialize_with = "text")]
+    pub name: Text,
     /// About how much smaller the pak is without it.
     pub bytes: u64,
 }
@@ -121,12 +155,28 @@ impl<T: Write + Seek + Send> Out for T {}
 
 pub trait PakBuilder: Sync {
     fn games(&self) -> &'static [Game];
+    /// The code of its games, as [`Pak::new`] is given it.
+    fn logic(&self) -> &'static [u8];
     /// Write the pak of `game`, one of [`Self::games`], from the player's copies. After an error `out` holds no pak.
     fn build(&self, game: &str, from: &Sources, job: &Job, out: &mut dyn Out) -> Result<()>;
     /// What a player of `game` saved before it was a pak: its pak reads these until it writes its own.
     fn old_saves(&self, _game: &str, _kept: &dyn Saves) -> Vec<OldSave> {
         Vec::new()
     }
+}
+
+/// Write a pak of `game` again with this builder's logic, its resources as they are.
+pub fn update(builder: &dyn PakBuilder, game: &Game, old: impl Read + Seek, job: &Job, out: &mut dyn Out) -> Result<()> {
+    let each = |size| {
+        job.written.fetch_add(size, Ordering::Relaxed);
+        job.go()
+    };
+    kumite_pak::update(old, &manifest(game), builder.logic(), out, each)?.flush()?;
+    Ok(())
+}
+
+fn manifest(game: &Game) -> kumite_pak::Manifest {
+    kumite_pak::Manifest { format: kumite_pak::FORMAT, id: game.id.into(), name: game.name.into(), version: game.version.into(), api: API, data: game.data }
 }
 
 /// Where OpenKumite keeps what a player saves: a folder, in a browser the page's storage.
@@ -247,8 +297,7 @@ pub struct Pak<'a> {
 impl<'a> Pak<'a> {
     pub fn new(game: &Game, logic: &[u8], job: &'a Job<'a>, out: &'a mut dyn Out) -> Result<Self> {
         job.go()?;
-        let manifest = kumite_pak::Manifest { format: kumite_pak::FORMAT, id: game.id.into(), name: game.name.into(), version: game.version.into(), api: API };
-        let writer = kumite_pak::Writer::new(out, &manifest, logic)?;
+        let writer = kumite_pak::Writer::new(out, &manifest(game), logic)?;
         Ok(Self { writer: Mutex::new(writer), names: Mutex::default(), job })
     }
     fn names(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, u64>> {
@@ -346,7 +395,7 @@ mod tests {
     use std::io::Cursor;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    const DEMO: Game = Game { id: "demo", name: "Demo", version: "1", stage: None, inputs: &[] };
+    const DEMO: Game = Game { id: "demo", name: "Demo", version: "1", data: 0, stage: None, inputs: &[] };
 
     #[test]
     fn of_two_folders_with_a_file_the_first_gives_it() {
@@ -372,6 +421,36 @@ mod tests {
         assert_eq!(pak.read("assets/b").unwrap(), b"under");
         // (moved from the work folder: not written twice)
         assert_eq!(written.into_inner(), 14);
+    }
+
+    #[test]
+    fn a_pak_takes_its_builders_logic_until_the_player_stops_it() {
+        struct New;
+        impl PakBuilder for New {
+            fn games(&self) -> &'static [Game] {
+                &[Game { version: "2", ..DEMO }]
+            }
+            fn logic(&self) -> &'static [u8] {
+                b"\0asm\x01\0\0\0new"
+            }
+            fn build(&self, _: &str, _: &Sources, _: &Job, _: &mut dyn Out) -> Result<()> {
+                bail!("no disc here")
+            }
+        }
+        let (stop, written) = (AtomicBool::new(false), AtomicU64::new(0));
+        let work = ok_converter_common::io::StdFs("nowhere".into());
+        let job = Job { log: &|_| {}, cancelled: &|| stop.load(Ordering::Relaxed), work: &work, scratch: &|| bail!("no archive here"), jobs: 1, written: &written };
+        let mut old = Cursor::new(Vec::new());
+        let pak = Pak::new(&DEMO, b"\0asm\x01\0\0\0", &job, &mut old).unwrap();
+        pak.write("a.png", b"abc").unwrap();
+        pak.finish().unwrap();
+        let mut out = Cursor::new(Vec::new());
+        update(&New, &New.games()[0], old.clone(), &job, &mut out).unwrap();
+        let mut pak = kumite_pak::Pak::open(out).unwrap();
+        assert_eq!((pak.manifest().version.clone(), pak.logic().unwrap(), pak.read("assets/a.png").unwrap()), ("2".into(), New.logic().to_vec(), b"abc".to_vec()));
+        assert_eq!(written.load(Ordering::Relaxed), 6, "made, then copied");
+        stop.store(true, Ordering::Relaxed);
+        assert!(update(&New, &New.games()[0], old, &job, &mut Cursor::new(Vec::new())).is_err());
     }
 
     #[test]
