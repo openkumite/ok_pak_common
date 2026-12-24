@@ -202,6 +202,26 @@ pub struct ClothNode {
     pub limits: [f32; 4],
     /// Bit 2: turned about y first, then z.
     pub flags: u8,
+    /// How much of the arena's wind it takes.
+    #[serde(default)]
+    pub wind: f32,
+    /// How much longer along its x it is drawn pointing straight up, and straight down.
+    #[serde(default)]
+    pub stretch: [f32; 2],
+    /// The [`ClothBody`]s that push it, in their order.
+    #[serde(default)]
+    pub bodies: Vec<usize>,
+}
+
+/// What pushes a Tekken Tag fighter's swaying nodes (the skin's extras `bodies`, from its pack's part 9).
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct ClothBody {
+    /// The node it moves with, and its place there.
+    pub node: usize,
+    pub matrix: Mat4,
+    /// 0 an ellipsoid, 1 an upright elliptic cylinder (`radii.y` half its height), 2 a point the tip stays `radii.z` from.
+    pub kind: u32,
+    pub radii: Vec3,
 }
 
 #[derive(Clone)]
@@ -243,6 +263,7 @@ pub struct Character {
     clip_index: HashMap<String, usize>,
     /// Tekken Tag's swaying nodes (none elsewhere).
     pub cloth: Vec<ClothNode>,
+    pub cloth_bodies: Vec<ClothBody>,
     /// Tekken 4's cloth vertices (its primitives' extras `ps2_cloth`): each vertex and the particle it is.
     pub particles: Vec<(usize, usize)>,
     /// Tekken Tag's Unknown's wolf (the skin's extras `follow`): each wolf node and the body node whose turn it takes
@@ -557,6 +578,7 @@ impl Character {
         let mut blades = pairs("moveset");
         blades.retain(|&[n, _]| n < nodes.len());
         let slots: Vec<[i32; 3]> = extras.as_ref().and_then(|e| serde_json::from_value(e["slots"].clone()).ok()).filter(|s: &Vec<[i32; 3]>| s.len() == 18).unwrap_or_default();
+        let cloth_bodies: Vec<ClothBody> = extras.as_ref().and_then(|e| serde_json::from_value(e["bodies"].clone()).ok()).unwrap_or_default();
         let cloth: Vec<ClothNode> = extras.and_then(|e| serde_json::from_value(e["cloth"].clone()).ok()).unwrap_or_default();
         let cloth = cloth.into_iter().filter(|c| nodes.get(c.node).is_some_and(|n| n.parent.is_some())).collect();
         Ok(Self {
@@ -579,6 +601,7 @@ impl Character {
             clips,
             clip_index,
             cloth,
+            cloth_bodies,
             particles,
             follow,
             blades,
@@ -736,6 +759,7 @@ impl Character {
             clips: self.clips_of(donor),
             clip_index: donor.clip_index.clone(),
             cloth: self.cloth.clone(),
+            cloth_bodies: self.cloth_bodies.clone(),
             particles: self.particles.clone(),
             follow: self.follow.clone(),
             blades: self.blades.clone(),
