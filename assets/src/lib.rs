@@ -1795,6 +1795,25 @@ impl Stage {
         Ok(st)
     }
 
+    /// A blended Tekken 4 layer's triangles of full alpha, solid (5), and the rest of it: the PS2 blends both, but a texel
+    /// of As 0x80 writes its depth too (TEST 0x51809: ATST EQUAL 0x80, AFAIL FB_ONLY), so Jungle's bank hides the water
+    /// level under it.
+    /// shortcut: opaque pictures only, a cut-out one's full texels write none; upgrade: the grass's two passes (4)
+    fn t4_solid(mut m: Mesh, textures: &[Image]) -> Vec<Mesh> {
+        let opaque = textures.get(m.texture).is_some_and(|t| t.rgba.as_chunks::<4>().0.iter().all(|p| p[3] == 255));
+        if m.blend != 3 || m.fade.is_some() || m.order.is_some() || !opaque {
+            return vec![m];
+        }
+        let full = |t: &[u32; 3]| t.iter().all(|&i| m.vertices.get(i as usize).is_some_and(|v| v.color[3] >= 0.996));
+        let (solid, rest): (Vec<[u32; 3]>, Vec<[u32; 3]>) = m.indices.as_chunks::<3>().0.iter().partition(|t| full(t));
+        if solid.is_empty() {
+            return vec![m];
+        }
+        let solid = Mesh { blend: 5, indices: solid.into_flattened(), ..m.clone() };
+        m.indices = rest.into_flattened();
+        [solid, m].into_iter().filter(|m| !m.indices.is_empty()).collect()
+    }
+
     /// A Tekken 4 arena's nodes (t4conv's glb, under the pack's placing root): everything is its model (`sky`, drawn as
     /// the arcade stages' model); a node that moves (its animation: helicopters' flights and rotors), faces the eye
     /// (`ps2_billboard`: light glows, turned about y) or follows it (`camera_locked`: the far scenery) is a chain of
@@ -1866,8 +1885,9 @@ impl Stage {
                 _ => {}
             }
         }
-        let mut masked = vec![];
+        let (mut masked, mut glows) = (vec![], vec![]);
         let mut stack: Vec<(gltf::Node, Vec<Joint>, bool, bool)> = scene.nodes().map(|n| (n, vec![], false, false)).collect();
+        stack.reverse();
         while let Some((n, mut chain, moving, under)) = stack.pop() {
             let ex = extras(n.extras().as_ref());
             let (t, r, s) = n.transform().decomposed();
@@ -1937,6 +1957,9 @@ impl Stage {
                     meshes.extend(copies);
                 }
                 let moving = moving || fading;
+                if !moving {
+                    meshes = meshes.into_iter().flat_map(|m| Self::t4_solid(m, &st.textures)).collect();
+                }
                 for mesh in &mut meshes {
                     mesh.brk = brk;
                     // (an underlay: an opaque one drawn first without depth (8, 7 once its picture is made opaque), a
@@ -1990,10 +2013,17 @@ impl Stage {
                         m,
                     )
                 }));
-                st.sky.extend(meshes);
+                if face { &mut glows } else { &mut st.sky }.extend(meshes);
             }
-            stack.extend(n.children().map(|c| (c, chain.clone(), moving, under)));
+            // (in the PS2's order: the arena's world (last in the file), then its nodes in turn (0x3DE6C0, 0x3D10D0): Jungle's
+            // caustics under its stream, not over it (GS dump t4fx23), Arena's light beams over its roof. The stack pops
+            // the last first)
+            let mut children: Vec<gltf::Node> = n.children().collect();
+            children.sort_by_key(|c| !c.name().is_some_and(|n| n.contains("_world")));
+            stack.extend(children.into_iter().rev().map(|c| (c, chain.clone(), moving, under)));
         }
+        // (the lights' glows, first in the file, over the arena)
+        st.sky.append(&mut glows);
         masked.sort_by_key(|(k, _)| *k);
         st.sky.extend(masked.into_iter().map(|(_, m)| m));
         // (OpenKumite draws to 400 m: the still scenery past 150 m (Beach's 1 km sky) drawn in along its line from the
@@ -2209,6 +2239,19 @@ fn to_image(d: &gltf::image::Data) -> Result<Image> {
 #[cfg(test)]
 mod tests {
     use super::channel_frame;
+
+    /// Jungle's bank: its triangles of full alpha are solid and come first, the thinning edge stays blended; a cut-out
+    /// picture's layer stays whole.
+    #[test]
+    fn a_blended_layers_full_triangles_are_solid() {
+        let v = |a: f32| super::Vertex { color: [1.0, 1.0, 1.0, a], ..Default::default() };
+        let picture = |a: u8| super::Image { width: 1, height: 1, rgba: vec![255, 255, 255, a] };
+        let m = super::Mesh { blend: 3, vertices: vec![v(1.0), v(1.0), v(1.0), v(0.0)], indices: vec![1, 2, 3, 0, 1, 2], ..Default::default() };
+        let split = |m: &super::Mesh, a: u8| super::Stage::t4_solid(m.clone(), &[picture(a)]).into_iter().map(|m| (m.blend, m.indices)).collect::<Vec<_>>();
+        assert_eq!(split(&m, 255), [(5, vec![0, 1, 2]), (3, vec![1, 2, 3])]);
+        assert_eq!(split(&m, 0), [(3, m.indices.clone())]);
+        assert_eq!(split(&super::Mesh { blend: 1, ..m.clone() }, 255), [(1, m.indices.clone())]);
+    }
 
     /// 0x1816EC: a rail 6 m wide across the view, 5 m out, is hidden by a fighter beyond it, not by one on the eye's
     /// side; a post 0.4 m wide fades by how far in from its ends the fighter is (1 - the farther / 500 mm).
