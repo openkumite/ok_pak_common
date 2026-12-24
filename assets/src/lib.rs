@@ -1194,6 +1194,10 @@ pub struct Stage {
     pub t4_water: Vec<[Vec3; 3]>,
     /// Its floor polygons of group flag 0x8000, as triangles (m): where an event camera may stand.
     pub t4_cam: Vec<[Vec3; 3]>,
+    /// The group flags of each triangle of [`Stage::floor`] (what its ground sounds like), and its polygons of group flag
+    /// 2, as triangles (m): the ceilings.
+    pub t4_flags: Vec<u32>,
+    pub t4_roof: Vec<[Vec3; 3]>,
     /// A Tekken 4 arena's walls at the fighters' height (scene extras `t4_walls`, its MHO quads' feet): each one's ends
     /// x, z to x, z and its outward normal x, z (m).
     pub t4_walls: Vec<[f32; 6]>,
@@ -1536,6 +1540,8 @@ impl Stage {
             t4_wet: vec![],
             t4_water: vec![],
             t4_cam: vec![],
+            t4_flags: vec![],
+            t4_roof: vec![],
             t4_walls: vec![],
             t4_quads: vec![],
             t4_breaks: serde_json::Value::Null,
@@ -1647,9 +1653,13 @@ impl Stage {
                 if flags & 0x8000 != 0 {
                     st.t4_cam.extend(tris.clone());
                 }
+                if flags & 2 != 0 {
+                    st.t4_roof.extend(tris.clone());
+                }
                 // (the floor is group flag 1's, 0x18AC68 with mask 1: not the water's surface over Beach's sea, Jungle's stream)
                 if flags & 1 != 0 && f(&p["n"][1]) > 0.05 {
                     st.floor.extend(tris);
+                    st.t4_flags.resize(st.floor.len(), flags as u32);
                 }
             }
             st.t4_walls = (v["t4_walls"].as_array().into_iter().flatten()).filter_map(|w| w.as_array().filter(|a| a.len() == 6).map(|a| std::array::from_fn(|k| a.get(k).map_or(0.0, f)))).collect();
