@@ -224,6 +224,53 @@ pub struct ClothBody {
     pub radii: Vec3,
 }
 
+/// A Tekken 3 fighter's link of hair, a tail or a skirt (the skin's extras `springs`), as 0x80037CBC swings it each
+/// frame; its directions and turns in the PS1's axes (y down, z away: glTF's half a turn about x).
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct Spring {
+    pub node: usize,
+    /// Its neutral turn on its parent (rows); the link points along its x.
+    pub turn: [[f32; 3]; 3],
+    /// How it swings; none: held neutral.
+    #[serde(default)]
+    pub swing: Option<Swing>,
+}
+
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct Swing {
+    /// Of 256: how much it keeps where its tip was, and how much gravity pulls it (the rest goes back to neutral).
+    pub lag: f32,
+    pub gravity: f32,
+    /// Its tip along its x (mm).
+    pub length: f32,
+    /// The pull's direction: of 256, how much of it is level.
+    pub pull: i32,
+    /// The signs of z, x (yaw), y, the level length (pitch), then of the yaw and the pitch.
+    pub signs: [f32; 6],
+    /// The thigh it is kept off (a node), the point on it, and the signs of the yaw and the pitch (its 5th and 6th)
+    /// that say which side is past it.
+    #[serde(default)]
+    pub thigh: Option<usize>,
+    #[serde(default)]
+    pub point: [f32; 3],
+    #[serde(default)]
+    pub limit_order: [f32; 6],
+    /// The signs with the thigh behind it: the thigh's, its own.
+    #[serde(default)]
+    pub behind: Option<[[f32; 6]; 2]>,
+    /// A dress's panel: the knees it hangs between.
+    #[serde(default)]
+    pub knees: Option<[usize; 2]>,
+    /// It turns up and down only.
+    #[serde(default)]
+    pub no_yaw: bool,
+    /// The least pitch, and the most of both turns either way (65536 a turn).
+    #[serde(default)]
+    pub min_pitch: Option<f32>,
+    #[serde(default)]
+    pub clamp: Option<f32>,
+}
+
 #[derive(Clone)]
 pub struct Character {
     pub name: String,
@@ -275,6 +322,8 @@ pub struct Character {
     /// Tekken 3: the 18 joint slots' places on their parents in the PS1's units (the skin's extras `slots`, P+0xF74 +
     /// 32 s + 0x14); empty when the file has none.
     pub slots: Vec<[i32; 3]>,
+    /// Tekken 3: the links that swing live, parents first (the skin's extras `springs`; none in an older pack).
+    pub springs: Vec<Spring>,
 }
 
 /// A converted Tekken 4 bone's parent, displacement and bind rotation.
@@ -578,6 +627,11 @@ impl Character {
         let mut blades = pairs("moveset");
         blades.retain(|&[n, _]| n < nodes.len());
         let slots: Vec<[i32; 3]> = extras.as_ref().and_then(|e| serde_json::from_value(e["slots"].clone()).ok()).filter(|s: &Vec<[i32; 3]>| s.len() == 18).unwrap_or_default();
+        let nodes_of = |s: &Spring| {
+            let w = s.swing.as_ref();
+            [Some(s.node), w.and_then(|w| w.thigh)].into_iter().chain(w.and_then(|w| w.knees).unwrap_or_default().map(Some)).flatten().all(|n| n < nodes.len())
+        };
+        let springs: Vec<Spring> = extras.as_ref().and_then(|e| serde_json::from_value(e["springs"].clone()).ok()).filter(|s: &Vec<Spring>| s.iter().all(nodes_of)).unwrap_or_default();
         let cloth_bodies: Vec<ClothBody> = extras.as_ref().and_then(|e| serde_json::from_value(e["bodies"].clone()).ok()).unwrap_or_default();
         let cloth: Vec<ClothNode> = extras.and_then(|e| serde_json::from_value(e["cloth"].clone()).ok()).unwrap_or_default();
         let cloth = cloth.into_iter().filter(|c| nodes.get(c.node).is_some_and(|n| n.parent.is_some())).collect();
@@ -606,6 +660,7 @@ impl Character {
             follow,
             blades,
             slots,
+            springs,
         })
     }
 
@@ -764,6 +819,7 @@ impl Character {
             follow: self.follow.clone(),
             blades: self.blades.clone(),
             slots: self.slots.clone(),
+            springs: self.springs.clone(),
         }
     }
 
