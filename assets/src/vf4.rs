@@ -6,6 +6,7 @@
 use crate::{import_glb, to_image, unpanic, Image, SkinVertex};
 use anyhow::Result;
 use glam::{Mat4, Quat, Vec3};
+use std::sync::Arc;
 
 /// How a part is drawn.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,7 +26,8 @@ pub struct Part {
     pub material: Option<u32>,
     /// Source mesh name, including facial expression variants.
     pub name: String,
-    pub texture: Option<Image>,
+    /// shared by the parts that wear it: an effect's thousands of small ones have a few pictures
+    pub texture: Option<Arc<Image>>,
     /// the texture repeats (else clamped)
     pub tiled: bool,
     pub tiled_v: bool,
@@ -93,6 +95,7 @@ fn parse(bytes: &[u8]) -> Result<Model> {
         None => Vec::new(),
     };
     let joints = joint_nodes.iter().filter_map(|&j| nodes.get(j).map(|n| n.name().unwrap_or_default().to_string())).collect();
+    let images: Vec<Option<Arc<Image>>> = images.iter().map(|d| to_image(d).ok().map(Arc::new)).collect();
     let mut parts: Vec<Part> = Vec::new();
     for node in &nodes {
         let Some(mesh) = node.mesh() else { continue };
@@ -146,7 +149,7 @@ fn parse(bytes: &[u8]) -> Result<Model> {
             let m = prim.material();
             let pbr = m.pbr_metallic_roughness();
             let tex = pbr.base_color_texture().map(|t| t.texture());
-            let texture = tex.as_ref().and_then(|t| images.get(t.source().index())).and_then(|d| to_image(d).ok());
+            let texture = tex.as_ref().and_then(|t| images.get(t.source().index()).cloned().flatten());
             let tiled = tex.as_ref().is_none_or(|t| t.sampler().wrap_s() == gltf::texture::WrappingMode::Repeat);
             let tiled_v = tex.as_ref().is_none_or(|t| t.sampler().wrap_t() == gltf::texture::WrappingMode::Repeat);
             let blend = match (m.alpha_mode(), m.name().is_some_and(|n| n.ends_with("_add"))) {
