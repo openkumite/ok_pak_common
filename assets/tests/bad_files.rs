@@ -208,3 +208,18 @@ fn a_doa2_stage_blends_its_named_blend_materials() {
     json["asset"]["generator"] = "doa2conv".into();
     assert_eq!(blend(&json).ok(), Some(vec![3]));
 }
+
+/// A Tekken Tag arena's strip without blending shows whole, whatever its picture's alpha (the dojo's ceiling); other
+/// games' cut-outs stay cut.
+#[test]
+fn a_tekken_tag_arenas_solid_strips_are_not_cut_out() {
+    let (mut json, bin) = model();
+    json["materials"][0]["alphaMode"] = "MASK".into();
+    let alpha = |j: &serde_json::Value| {
+        let s = ok_pak_assets::Stage::from_glb(&glb(j, &bin)).unwrap();
+        s.meshes.iter().map(|m| (m.blend, s.textures[m.texture].rgba[3])).collect::<Vec<_>>()
+    };
+    assert_eq!(alpha(&json), [(0, 0)]);
+    json["scenes"][0]["extras"] = serde_json::json!({"drum": "model", "drum_depth": "floor"});
+    assert_eq!(alpha(&json), [(0, 255)]);
+}
