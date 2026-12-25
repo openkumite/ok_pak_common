@@ -1,8 +1,8 @@
 # What every pak builder's own workflow (.github/workflows/ci.yml there) calls: its checks, and its module for
 # OpenKumite, NAME.builder. For a tag vX.Y.Z, equal to Cargo.toml's version, the module is published as a release.
 # A module holds the converters and the game's logic, no data of any game: a pak is made on the player's own device.
-# A builder calls it at a commit, and ok_pak_common is taken at that commit too; the other projects it reads beside
-# itself as they are on their main branches.
+# A builder calls it at a commit, whose build_module.sh it runs too. Every project the builder uses is fetched by cargo,
+# at the commit its Cargo.lock names.
 name: builder
 
 on:
@@ -30,23 +30,14 @@ jobs:
         run: |
           v=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -1)
           [ "v$v" = "$GITHUB_REF_NAME" ] || { echo "::error::tag $GITHUB_REF_NAME, but Cargo.toml's version is $v"; exit 1; }
-      - name: The projects beside this one
+      - name: ok_pak_common's build_module.sh
         env:
           COMMON: ${{ job.workflow_sha }}
         run: |
-          # (those its Cargo.toml names by their folders, then those that these name)
-          cd ..
           [ -n "$COMMON" ] || { echo "::error::the commit of ok_pak_common is not known"; exit 1; }
-          git init -q ok_pak_common
-          git -C ok_pak_common fetch -q --depth 1 https://github.com/openkumite/ok_pak_common "$COMMON"
-          git -C ok_pak_common checkout -q FETCH_HEAD
-          echo "ok_pak_common $COMMON"
-          while new=$(grep -ohE '\.\./(openkumite|ok_[a-z0-9_]+)' */Cargo.toml */*/Cargo.toml | cut -c4- | sort -u | while read -r name; do [ -e "$name" ] || echo "$name"; done) && [ -n "$new" ]; do
-            for name in $new; do
-              git clone -q --depth 1 "https://github.com/openkumite/$name"
-              echo "$name $(git -C "$name" rev-parse HEAD)"
-            done
-          done
+          git init -q ../ok_pak_common
+          git -C ../ok_pak_common fetch -q --depth 1 https://github.com/openkumite/ok_pak_common "$COMMON"
+          git -C ../ok_pak_common checkout -q FETCH_HEAD
       - uses: dtolnay/rust-toolchain@stable
         with:
           targets: wasm32-wasip1
