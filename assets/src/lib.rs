@@ -2052,6 +2052,11 @@ impl Stage {
                 }
                 for mesh in &mut meshes {
                     mesh.brk = brk;
+                    // (the arena's own reflecting batches are clipped at the picture's edge, an effect node's triangle dropped
+                    // whole (GS dump of Beach: the wash's sky ends on the clip edge, node 303's plane past it): cell x 1)
+                    if n.name().is_some_and(|n| n.contains("_world")) {
+                        mesh.vertices.iter_mut().filter(|v| v.normal[3] % 16.0 == 6.0).for_each(|v| v.cell[0] = 1.0);
+                    }
                     // (an underlay: an opaque one drawn first without depth (8, 7 once its picture is made opaque), a
                     // blended one 50 cm lower, under the floors it fills in for)
                     if under && mesh.blend == 5 {
