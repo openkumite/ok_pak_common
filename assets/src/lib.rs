@@ -1252,7 +1252,7 @@ pub struct Stage {
     /// A Tekken 4 arena's ground: its still opaque, blended (Lab's see-through floor) or underlaid (Arena's) faces turned
     /// up (to 37 degrees) within 3 m of the fight's floor, but those of nodes fading by the view's angle (Hon-Maru's
     /// rails and the boards beyond them), metres (t4conv's README: every drawn floor lies at its collision floor's
-    /// height): what the feet stand on and the fighters' shadows fall on.
+    /// height): what the feet stand on (and the shadows fall on where [`Self::shadow_sheets`] is empty).
     pub ground: Vec<[Vec3; 3]>,
     /// A Tekken 4 arena's turn about y in its place (radians; the pack's placing root): its reflections are of its own
     /// axes (None: not a Tekken 4 arena).
@@ -1262,6 +1262,9 @@ pub struct Stage {
     /// How many of [`Self::ground`]'s faces, first, are solid (the others blended: Lab's see-through floor, Jungle's
     /// water).
     pub ground_solid: usize,
+    /// A Tekken 4 arena's shadow receivers near the fight's floor, metres: the PS2 draws a fighter's shadow on these
+    /// alone, once (GS dump of Beach: one sheet just over the sand and its wash). Laboratory's has none.
+    pub shadow_sheets: Vec<[Vec3; 3]>,
     /// A Tekken 4 arena's collision floor (scene extras `t4_floor`, its UNDNEW polygons): those of group flag 1 turned
     /// up, as triangles (m).
     pub floor: Vec<[Vec3; 3]>,
@@ -1615,6 +1618,7 @@ impl Stage {
             env_turn: None,
             t4_place: Mat4::IDENTITY,
             ground_solid: 0,
+            shadow_sheets: Vec::new(),
             floor: vec![],
             t4_rise: vec![],
             t4_wet: vec![],
@@ -1823,9 +1827,11 @@ impl Stage {
                     })
                     .filter(|[a, b, c]| (b - a).cross(c - a).normalize_or_zero().y.abs() > 0.8 && [a, b, c].iter().all(|v| v.y.abs() < 3.0))
             };
-            // (the shadow receivers' faces, [`Stage::t4_nodes`], solid)
+            // (the shadow receivers' faces, [`Stage::t4_nodes`]: not drawn and no ground, 6 to 30 mm over the floor)
             let receivers = std::mem::take(&mut st.ground);
-            st.ground = faces(true).chain(receivers.into_iter().filter(|[a, b, c]| (b - a).cross(c - a).normalize_or_zero().y.abs() > 0.8 && [a, b, c].iter().all(|v| v.y.abs() < 3.0))).collect();
+            // (one side of each: a two-sided one is here twice, and would darken twice)
+            st.shadow_sheets = receivers.into_iter().filter(|[a, b, c]| (b - a).cross(c - a).normalize_or_zero().y > 0.8 && [a, b, c].iter().all(|v| v.y.abs() < 3.0)).collect();
+            st.ground = faces(true).collect();
             st.ground_solid = st.ground.len();
             st.ground.extend(faces(false).collect::<Vec<_>>());
             return Ok(st);
@@ -2061,7 +2067,7 @@ impl Stage {
                     // blended one 50 cm lower, under the floors it fills in for)
                     if under && mesh.blend == 5 {
                         mesh.blend = 8;
-                    } else if under {
+                    } else if under && ex["ps2_shadow_only"] != true {
                         mesh.vertices.iter_mut().for_each(|v| v.pos[1] -= 0.5);
                     }
                     // (an effect node's sliding opaque picture (12): over the wall at its depth, as the PS2 draws the nodes
@@ -2083,7 +2089,7 @@ impl Stage {
                     }
                 }
                 // (a shadow receiver, not drawn: the PS2 draws only the fighters' shadow on it (Hon-Maru's floor-sized quad,
-                // Jungle's grey ribbon); its faces stay ground, [`Stage::ground`])
+                // Jungle's grey ribbon); its faces are kept, [`Stage::shadow_sheets`])
                 if ex["ps2_shadow_only"] == true {
                     for m in meshes.drain(..) {
                         let at = |i: u32| m.vertices.get(i as usize).map(|v| Vec3::from(v.pos));
@@ -2397,6 +2403,32 @@ mod tests {
         let shown: Vec<usize> = (0..9).map(|t| channel_frame(4, 0xC0, 2, t)).collect();
         assert_eq!(shown, [2, 2, 3, 0, 0, 1, 2, 3, 3]);
         assert_eq!((0..5).map(|t| channel_frame(2, 0x100, 0, t)).collect::<Vec<_>>(), [0, 1, 0, 1, 0]);
+    }
+
+    /// Each Tekken 4 arena but Laboratory has its shadow sheets, one side of each, over most of its floor and at most
+    /// 5 cm above it (Mall's lay 47 cm under it), and they are no ground (OK_T4_ROOT, as below).
+    #[test]
+    fn shadow_sheets_lie_on_the_floor() {
+        let Some(dir) = std::env::var_os("OK_T4_ROOT").map(|r| std::path::PathBuf::from(r).join("packs/t4/assets/t4")).filter(|d| d.is_dir()) else {
+            return eprintln!("skipping: no OK_T4_ROOT");
+        };
+        for k in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 16] {
+            let file = dir.join(format!("stage_{k:02}.glb"));
+            if !file.is_file() {
+                continue;
+            }
+            let st = super::Stage::load(&file).unwrap();
+            assert_eq!(st.shadow_sheets.is_empty(), k == 6, "arena {k}");
+            assert!(st.shadow_sheets.iter().all(|[a, b, c]| (*b - *a).cross(*c - *a).y > 0.0), "arena {k}: a sheet's back");
+            assert!(!st.shadow_sheets.iter().any(|t| st.ground.contains(t)), "arena {k}: a sheet as ground");
+            let over = (0..1600).filter_map(|i| {
+                let (x, z) = ((i % 40) as f32 - 19.8, (i / 40) as f32 - 19.7);
+                let g = super::ground_at(&st.ground, x, z, super::ground_at(&st.floor, x, z, 3.0)? + 0.3)?;
+                Some((-0.001..0.05).contains(&(super::ground_at(&st.shadow_sheets, x, z, g + 0.3)? - g)))
+            });
+            let (on, all) = over.fold((0, 0), |(on, all), o| (on + u32::from(o), all + 1));
+            assert!(k == 6 || on * 2 > all, "arena {k}: {on} of {all} places");
+        }
     }
 
     /// Hon-Maru's four flame materials play their 32 pictures at 30 a second (OK_T4_ROOT: a game folder with the
