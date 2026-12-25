@@ -222,4 +222,8 @@ fn a_tekken_tag_arenas_solid_strips_are_not_cut_out() {
     assert_eq!(alpha(&json), [(0, 0)]);
     json["scenes"][0]["extras"] = serde_json::json!({"drum": "model", "drum_depth": "floor"});
     assert_eq!(alpha(&json), [(0, 255)]);
+    // (ALPHA 0x42: subtracted from what is behind)
+    json["materials"][0]["alphaMode"] = "BLEND".into();
+    json["materials"][0]["name"] = "subtract".into();
+    assert_eq!(alpha(&json), [(24, 0)]);
 }

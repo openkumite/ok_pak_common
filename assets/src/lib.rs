@@ -886,7 +886,7 @@ pub struct Mesh {
     /// in place of its texture, its texture coordinates across that frame's 4:3 picture (its material named
     /// `previous_frame`: Tekken 2's Devil stage's window); 7 drawn first, without depth (a Tekken 4
     /// underlay), 21-23 1-3 among the underlays (a Tekken 4 batch at Z 0, `ps2_z0`); 10 only its alpha written to the frame's (a Tekken 4 mask, `ps2_alpha_only`), 11 added by that
-    /// alpha (`ps2_dst_alpha`: Cs x Ad + Cd), 13 blended over it by that alpha (an `alpha` pass's: Cs x Ad + Cd x (1 -
+    /// alpha (`ps2_dst_alpha`: Cs x Ad + Cd), 24 subtracted from it (its material named `subtract`), 13 blended over it by that alpha (an `alpha` pass's: Cs x Ad + Cd x (1 -
     /// Ad)), all after the other strips; 12 drawn over, a hair nearer (a Tekken 4 effect node's opaque layer).
     pub blend: u8,
     /// A still Tekken 4 node's fades (its `ps2_fx`, [`Fade::at`]) and this layer's part in them: 0 a blended layer,
@@ -1541,6 +1541,7 @@ impl Stage {
                     _ if doa2 && prim.material().alpha_mode() == gltf::material::AlphaMode::Blend => 3,
                     (_, _, Some("additive")) => 1,
                     (_, _, Some("shade")) => 2,
+                    (_, _, Some("subtract")) => 24,
                     (_, _, Some("previous_frame")) => 5,
                     // Tekken Tag's ordinary blend (ALPHA 0x44, unnamed) faded by its vertices' alpha: the hall's
                     // floor's dark edge, a mist
@@ -1557,7 +1558,9 @@ impl Stage {
                     // `opaque_copies`
                     // shortcut: a texel of alpha under half also hides what is behind it, which the GS leaves out of
                     // the depth; upgrade: a blend that writes no depth for them
-                    _ if tag && prim.material().alpha_mode() == gltf::material::AlphaMode::Mask => 5,
+                    // (not what lies over 30 m up: before the converter named it, arena 10's subtracting cloud was
+                    // marked as one too, and stays cut out there)
+                    _ if tag && prim.material().alpha_mode() == gltf::material::AlphaMode::Mask && pos.iter().any(|p| p[1] < 30.0) => 5,
                     _ => 0,
                 };
                 // (a pass at Z 0 painted among the underlays, in its order)
