@@ -15,7 +15,7 @@ glam = { version = "=0.34.3", features = ["bytemuck", "libm", "scalar-math", "se
 # pinned: a fight must stay the same on every computer
 libm = "=0.2.16"
 anyhow = "1"
-kumite_pak = { path = "../openkumite/crates/kumite_pak", optional = true }
+kumite_pak = { git = "https://github.com/openkumite/openkumite", branch = "main", optional = true }
 ok_converter_common = { git = "https://github.com/openkumite/ok_converter_common", branch = "main", default-features = false, features = ["disc"], optional = true }
 serde = { version = "1", features = ["derive"], optional = true }
 serde_json = { version = "1", optional = true }
