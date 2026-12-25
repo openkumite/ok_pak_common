@@ -4,6 +4,11 @@ use ok_pak_assets::vf4::Model;
 use serde_json::json;
 
 fn triangle(scale: Option<f32>, mapping: Option<u32>) -> Vec<u8> {
+    let (j, bin) = parts_of_triangle(scale, mapping);
+    glb(&j, bin)
+}
+
+fn parts_of_triangle(scale: Option<f32>, mapping: Option<u32>) -> (serde_json::Value, Vec<u8>) {
     let mut bin = Vec::new();
     for x in [0.0f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
         bin.extend(x.to_le_bytes());
@@ -30,7 +35,11 @@ fn triangle(scale: Option<f32>, mapping: Option<u32>) -> Vec<u8> {
         j["materials"] = json!([{"extras":{"mapping_flags":mapping,"ambient":0.25}}]);
         j["meshes"][0]["primitives"][0]["material"] = json!(0);
     }
-    let mut text = serde_json::to_vec(&j).unwrap();
+    (j, bin)
+}
+
+fn glb(j: &serde_json::Value, mut bin: Vec<u8>) -> Vec<u8> {
+    let mut text = serde_json::to_vec(j).unwrap();
     while !text.len().is_multiple_of(4) {
         text.push(b' ');
     }
@@ -72,4 +81,26 @@ fn generated_mapping_is_material_state_and_defaults_off() {
         assert_eq!(model.parts[0].display_flags, 0);
         assert_eq!(model.parts[0].ambient, if flags.is_some() { 0.25 } else { 1.0 });
     }
+}
+
+#[test]
+fn parts_of_one_picture_share_it() {
+    let mut png = Vec::new();
+    let mut encoder = png::Encoder::new(&mut png, 2, 2);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.write_header().unwrap().write_image_data(&[7; 16]).unwrap();
+    let (mut j, mut bin) = parts_of_triangle(None, Some(0));
+    bin.resize(bin.len().next_multiple_of(4), 0);
+    j["bufferViews"].as_array_mut().unwrap().push(json!({"buffer":0,"byteOffset":bin.len(),"byteLength":png.len()}));
+    bin.extend(png);
+    j["buffers"][0]["byteLength"] = json!(bin.len());
+    j["images"] = json!([{"bufferView":3,"mimeType":"image/png"}]);
+    j["textures"] = json!([{"source":0}]);
+    j["materials"][0]["pbrMetallicRoughness"] = json!({"baseColorTexture":{"index":0}});
+    let primitive = j["meshes"][0]["primitives"][0].clone();
+    j["meshes"][0]["primitives"].as_array_mut().unwrap().push(primitive);
+    let model = Model::from_glb(&glb(&j, bin)).unwrap();
+    let [a, b] = [0, 1].map(|i| model.parts[i].texture.as_ref().unwrap());
+    assert_eq!(a.rgba, [7; 16]);
+    assert!(std::sync::Arc::ptr_eq(a, b));
 }
