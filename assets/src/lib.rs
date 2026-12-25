@@ -886,7 +886,7 @@ pub struct Mesh {
     /// in place of its texture, its texture coordinates across that frame's 4:3 picture (its material named
     /// `previous_frame`: Tekken 2's Devil stage's window); 7 drawn first, without depth (a Tekken 4
     /// underlay), 21-23 1-3 among the underlays (a Tekken 4 batch at Z 0, `ps2_z0`); 10 only its alpha written to the frame's (a Tekken 4 mask, `ps2_alpha_only`), 11 added by that
-    /// alpha (`ps2_dst_alpha`: Cs x Ad + Cd), 13 blended over it by that alpha (an `alpha` pass's: Cs x Ad + Cd x (1 -
+    /// alpha (`ps2_dst_alpha`: Cs x Ad + Cd), 24 subtracted from it (its material named `subtract`), 13 blended over it by that alpha (an `alpha` pass's: Cs x Ad + Cd x (1 -
     /// Ad)), all after the other strips; 12 drawn over, a hair nearer (a Tekken 4 effect node's opaque layer).
     pub blend: u8,
     /// A still Tekken 4 node's fades (its `ps2_fx`, [`Fade::at`]) and this layer's part in them: 0 a blended layer,
@@ -1415,6 +1415,8 @@ impl Stage {
         let see_through: Vec<bool> = textures.iter().map(translucent).collect();
         // a Tekken 4 arena (scene extras `t4`: the Tekken 4 pack's, t4conv's glb as its gallery draws it)
         let t4 = doc.scenes().next().and_then(|s| s.extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok())).is_some_and(|v| v["t4"].is_u64());
+        // a Tekken Tag arena (its scene's `drum_depth`)
+        let tag = !t4 && doc.scenes().next().and_then(|s| s.extras().as_ref().and_then(|x| serde_json::from_str::<serde_json::Value>(x.get()).ok())).is_some_and(|v| v["drum_depth"] == "floor");
         // a Dead or Alive 2 stage (doa2conv's): its BLEND materials, named by their picture, are the GS's blended
         // strips (render flags 0x10/0x90, ABE 1)
         let doa2 = doc.as_json().asset.generator.as_deref() == Some("doa2conv");
@@ -1539,6 +1541,7 @@ impl Stage {
                     _ if doa2 && prim.material().alpha_mode() == gltf::material::AlphaMode::Blend => 3,
                     (_, _, Some("additive")) => 1,
                     (_, _, Some("shade")) => 2,
+                    (_, _, Some("subtract")) => 24,
                     (_, _, Some("previous_frame")) => 5,
                     // Tekken Tag's ordinary blend (ALPHA 0x44, unnamed) faded by its vertices' alpha: the hall's
                     // floor's dark edge, a mist
@@ -1550,6 +1553,14 @@ impl Stage {
                     // ... a floor cell's (Eddy's grass): its texels of full alpha drawn with their depth, the others
                     // blended over them (TEST 0x5180B: AFAIL FB_ONLY)
                     (_, _, None) if prim.material().alpha_mode() == gltf::material::AlphaMode::Blend && cells.iter().any(|c| c[3] > 0.0) => 4,
+                    // ... its strips without blending are solid: TEST 0x5180B's AFAIL FB_ONLY writes the colour of every
+                    // texel, the alpha only what a later pass reads (the dojo's ceiling, lit by its own); 5 until
+                    // `opaque_copies`
+                    // shortcut: a texel of alpha under half also hides what is behind it, which the GS leaves out of
+                    // the depth; upgrade: a blend that writes no depth for them
+                    // (not what lies over 30 m up: before the converter named it, arena 10's subtracting cloud was
+                    // marked as one too, and stays cut out there)
+                    _ if tag && prim.material().alpha_mode() == gltf::material::AlphaMode::Mask && pos.iter().any(|p| p[1] < 30.0) => 5,
                     _ => 0,
                 };
                 // (a pass at Z 0 painted among the underlays, in its order)
@@ -1760,34 +1771,7 @@ impl Stage {
         }
         if t4 {
             Self::t4_nodes(&mut st, &doc, &scene, &buffers, &mesh_data)?;
-            // (an opaque mesh's picture: a copy of full alpha, made once, where the picture has any less)
-            let mut copies: HashMap<usize, usize> = HashMap::new();
-            for m in &mut st.sky {
-                if !matches!(m.blend, 5 | 8 | 12) && m.fade.is_none_or(|f| f.1 != 2) {
-                    continue;
-                }
-                m.blend = match m.blend {
-                    8 => 7,
-                    b @ (3 | 12 | 21..=23) => b,
-                    _ => 0,
-                };
-                if let Some(&k) = copies.get(&m.texture) {
-                    m.texture = k;
-                    continue;
-                }
-                let Some(t) = st.textures.get(m.texture).filter(|t| t.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < 255)) else {
-                    copies.insert(m.texture, m.texture);
-                    continue;
-                };
-                let copy = Image { width: t.width, height: t.height, rgba: t.rgba.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b, 255]).collect() };
-                for v in [&mut st.filtered, &mut st.smooth, &mut st.clamped, &mut st.tiled] {
-                    let f = v.get(m.texture).copied().unwrap_or(false);
-                    v.push(f);
-                }
-                st.textures.push(copy);
-                copies.insert(m.texture, st.textures.len() - 1);
-                m.texture = st.textures.len() - 1;
-            }
+            opaque_copies(&mut st, true);
             // (the batches at Z 0 in the PS2's draw order, `ps2_order`: later ones cover earlier ones, Underground's
             // stands its far city)
             let at: Vec<usize> = (0..st.sky.len()).filter(|&i| st.sky.get(i).is_some_and(|m| matches!(m.blend, 7 | 21..=23))).collect();
@@ -1887,6 +1871,9 @@ impl Stage {
                 }
             }
             stack.extend(n.children().map(|c| (c, xf, None)));
+        }
+        if tag {
+            opaque_copies(&mut st, false);
         }
         Ok(st)
     }
@@ -2318,6 +2305,46 @@ fn png_size(b: &[u8]) -> Option<(u32, u32)> {
 /// [`import_glb`] are what keep it from one.
 fn unpanic<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
     std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).unwrap_or_else(|_| bail!("a bad glb"))
+}
+
+/// The opaque meshes' pictures (blend 5; Tekken 4's `t4` layers too): a copy of full alpha, made once, where the
+/// picture has any less.
+fn opaque_copies(st: &mut Stage, t4: bool) {
+    let mut copies: HashMap<usize, usize> = HashMap::new();
+    let mut meshes = std::mem::take(&mut st.sky);
+    let sky = meshes.len();
+    meshes.append(&mut st.meshes);
+    for m in &mut meshes {
+        if !(m.blend == 5 || t4 && (matches!(m.blend, 8 | 12) || m.fade.is_some_and(|f| f.1 == 2))) {
+            continue;
+        }
+        m.blend = match m.blend {
+            8 => 7,
+            b @ (3 | 12 | 21..=23) => b,
+            _ => 0,
+        };
+        if let Some(&k) = copies.get(&m.texture) {
+            m.texture = k;
+            continue;
+        }
+        // (a cut-out's half: what is over it shows whole as it is; an animated picture is drawn over in its place)
+        let least = if t4 { 255 } else { 128 };
+        let still = !st.channels.iter().any(|c| c.image == m.texture);
+        let Some(t) = st.textures.get(m.texture).filter(|t| still && t.rgba.as_chunks::<4>().0.iter().any(|p| p[3] < least)) else {
+            copies.insert(m.texture, m.texture);
+            continue;
+        };
+        let copy = Image { width: t.width, height: t.height, rgba: t.rgba.as_chunks::<4>().0.iter().flat_map(|&[r, g, b, _]| [r, g, b, 255]).collect() };
+        for v in [&mut st.filtered, &mut st.smooth, &mut st.clamped, &mut st.tiled] {
+            let f = v.get(m.texture).copied().unwrap_or(false);
+            v.push(f);
+        }
+        st.textures.push(copy);
+        copies.insert(m.texture, st.textures.len() - 1);
+        m.texture = st.textures.len() - 1;
+    }
+    st.meshes = meshes.split_off(sky);
+    st.sky = meshes;
 }
 
 /// A picture most of whose seen texels (alpha over 16) are partly see-through (alpha under 240).
