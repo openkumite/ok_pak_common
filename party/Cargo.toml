@@ -1,0 +1,23 @@
+[package]
+name = "ok_pak_party"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+publish = false
+description = "Matches of up to four at one computer or online, for every pak: the table, the room and the rollback. A pak's workspace must take ggrs from OpenKumite's repository (`[patch.crates-io]`): the published one stops in a pak"
+
+[features]
+# a match played over several computers in a test
+testing = ["dep:ggrs"]
+
+[dependencies]
+anyhow = "1"
+ggrs = { version = "=0.13.0", optional = true }
+kumite_net = { git = "https://github.com/openkumite/openkumite", branch = "main", features = ["runtime"] }
+kumite_sdk = { git = "https://github.com/openkumite/openkumite", branch = "main" }
+ok_pak_common = { path = ".." }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[lints]
+workspace = true
