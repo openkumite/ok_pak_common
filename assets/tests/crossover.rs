@@ -149,7 +149,7 @@ fn retarget(to: &mut Character, from: &Character, clip: usize, to_ttt: bool) -> 
             out.translations[i] = c.translations[s].as_ref().map(|v| v.iter().map(|t| *t * size).collect());
         }
     }
-    to.clips.push(out);
+    to.clips.push(out.into());
     to.clips.len() - 1
 }
 
