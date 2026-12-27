@@ -227,3 +227,33 @@ fn a_tekken_tag_arenas_solid_strips_are_not_cut_out() {
     json["materials"][0]["name"] = "subtract".into();
     assert_eq!(alpha(&json), [(24, 0)]);
 }
+
+#[test]
+fn a_motion_file_is_read_when_it_is_played() {
+    let (json, bin) = model();
+    let bytes = glb(&json, &bin);
+    let dir = std::env::temp_dir().join(format!("ok_clips_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let (good, bad) = (dir.join("motion_0001.glb"), dir.join("motion_0002.glb"));
+    std::fs::write(&good, &bytes).unwrap();
+    std::fs::write(&bad, b"not a glb").unwrap();
+    let mut eager = ok_pak_assets::Character::from_glb(&bytes).unwrap();
+    let mut lazy = eager.clone();
+    eager.add_motions(&bytes).unwrap();
+    assert!(lazy.add_motion_files(vec![dir.join("motion_0003.glb")]).is_err());
+    let own = lazy.clips.len();
+    lazy.add_motion_files(vec![good, bad]).unwrap();
+    let k = lazy.clip("motion_0001").unwrap();
+    assert!(k == own && !lazy.clips[k].is_made());
+    let (a, b) = (&eager.clips[own], &lazy.clips[k]);
+    assert_eq!((a.frames, format!("{:?}{:?}", a.rotations, a.translations)), (b.frames, format!("{:?}{:?}", b.rotations, b.translations)));
+    assert!(lazy.clips[k].is_made() && lazy.clone().clips[k].is_made());
+    // (one that cannot be read stands still)
+    let still = lazy.pose(lazy.clip("motion_0002").unwrap(), 3, true);
+    assert_eq!(still.len(), lazy.nodes.len());
+    // (a changed clip is its body's own)
+    let mut other = lazy.clone();
+    other.clips[k].frames = 77;
+    assert_ne!(lazy.clips[k].frames, 77);
+    std::fs::remove_dir_all(&dir).unwrap();
+}

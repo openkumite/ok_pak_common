@@ -16,6 +16,7 @@ use anyhow::{bail, Context, Result};
 use glam::{Mat4, Quat, Vec3};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 /// The converted data's layout this engine reads (manifest.json `format`).
 pub const FORMAT: u64 = 8;
@@ -151,6 +152,94 @@ pub struct Clip {
     /// Tekken 3: each frame's 49 channels as the PS1 decodes them (animation extras `channels`, 0x80038B4C: the root,
     /// the hands' and feet's targets, their twists, ten joints' x, y, z); empty when the file has none.
     pub channels: Vec<[i16; 49]>,
+}
+
+impl Clip {
+    /// A clip that moves nothing on a skeleton of `nodes`: what stands in for one that cannot be read.
+    fn still(name: &str, nodes: usize) -> Self {
+        Self { name: name.to_string(), rotations: vec![None; nodes], translations: vec![None; nodes], scales: vec![None; nodes], ..Self::default() }
+    }
+}
+
+type MakeClip = Box<dyn Fn() -> Clip + Send + Sync>;
+
+/// A character's clip, made when it is first looked at: a Tekken Tag fighter has some 1,400, a file each, and a fight
+/// plays a few dozen of them.
+#[derive(Clone)]
+pub struct LazyClip(Arc<(OnceLock<Clip>, Option<MakeClip>)>);
+
+impl LazyClip {
+    fn new(make: impl Fn() -> Clip + Send + Sync + 'static) -> Self {
+        Self(Arc::new((OnceLock::new(), Some(Box::new(make)))))
+    }
+
+    /// Whether it was looked at.
+    pub fn is_made(&self) -> bool {
+        self.0 .0.get().is_some()
+    }
+}
+
+impl From<Clip> for LazyClip {
+    fn from(clip: Clip) -> Self {
+        Self(Arc::new((OnceLock::from(clip), None)))
+    }
+}
+
+impl std::ops::Deref for LazyClip {
+    type Target = Clip;
+    fn deref(&self) -> &Clip {
+        self.0 .0.get_or_init(|| self.0 .1.as_ref().map_or_else(Clip::default, |make| make()))
+    }
+}
+
+impl std::ops::DerefMut for LazyClip {
+    fn deref_mut(&mut self) -> &mut Clip {
+        if Arc::get_mut(&mut self.0).is_none_or(|c| c.0.get().is_none()) {
+            *self = Self::from(Clip::clone(self));
+        }
+        // (its own now, and made)
+        #[allow(clippy::expect_used)]
+        Arc::get_mut(&mut self.0).and_then(|c| c.0.get_mut()).expect("a clip just made")
+    }
+}
+
+impl std::fmt::Debug for LazyClip {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        self.0 .0.fmt(f)
+    }
+}
+
+/// How a donor's tracks go onto a skeleton, node by node ([`Character::with_clips_of`]).
+struct Onto {
+    /// The donor's node of each node's name, and whether the node is the root.
+    from: Vec<(Option<usize>, bool)>,
+    size: f32,
+}
+
+impl Onto {
+    fn new(nodes: &[Node], donor: &[Node]) -> Self {
+        let from = nodes.iter().map(|n| (donor.iter().position(|o| o.name == n.name).filter(|_| !n.name.starts_with("bone_")), n.parent.is_none())).collect();
+        let leg = |nodes: &[Node]| nodes.iter().filter(|n| n.name == "shin_A" || n.name == "foot_A").map(|n| n.translation.length()).sum::<f32>();
+        let size = if leg(donor) > 0.0 && leg(nodes) > 0.0 { leg(nodes) / leg(donor) } else { 1.0 };
+        Self { from, size }
+    }
+
+    fn clip(&self, c: &Clip) -> Clip {
+        fn pick<T: Clone>(from: &[(Option<usize>, bool)], v: &[Option<T>]) -> Vec<Option<T>> {
+            from.iter().map(|j| j.0.and_then(|j| v.get(j)?.clone())).collect()
+        }
+        // (the root's scaled to this skeleton; another node's, a scene's face, as it is)
+        let place = |&(j, root): &(Option<usize>, bool)| Some(c.translations.get(j?)?.as_ref()?.iter().map(|t| if root { *t * self.size } else { *t }).collect());
+        Clip {
+            name: c.name.clone(),
+            frames: c.frames,
+            rotations: pick(&self.from, &c.rotations),
+            translations: self.from.iter().map(place).collect(),
+            scales: pick(&self.from, &c.scales),
+            angles: c.angles.clone(),
+            channels: c.channels.clone(),
+        }
+    }
 }
 
 /// gamedata/shadows.json (export_shadows): the fighters' shadow meshes, each with the model records it serves.
@@ -306,7 +395,7 @@ pub struct Character {
     pub mark: Option<[u32; 6]>,
     /// Tekken Tag's True Ogre and Devil: their wings (the skin's extras `wings`).
     pub wings: Option<Wings>,
-    pub clips: Vec<Clip>,
+    pub clips: Vec<LazyClip>,
     clip_index: HashMap<String, usize>,
     /// Tekken Tag's swaying nodes (none elsewhere).
     pub cloth: Vec<ClothNode>,
@@ -355,9 +444,35 @@ impl Character {
     /// `motions/motion_NNNN.glb`), each track on the node of its name as [`Character::with_clips_of`] takes them.
     pub fn add_motions(&mut self, bytes: &[u8]) -> Result<()> {
         let donor = unpanic(|| Self::parse_glb(bytes, true))?;
-        for clip in self.clips_of(&donor) {
+        let onto = Onto::new(&self.nodes, &donor.nodes);
+        for clip in &donor.clips {
             self.clip_index.insert(clip.name.clone(), self.clips.len());
-            self.clips.push(clip);
+            self.clips.push(onto.clip(clip).into());
+        }
+        Ok(())
+    }
+
+    /// [`Character::add_motions`] of files of one clip each, named as their file: each read when it is first played. One
+    /// that is not there is an error now, one that cannot be read moves nothing then.
+    pub fn add_motion_files(&mut self, files: Vec<PathBuf>) -> Result<()> {
+        let nodes: Arc<[Node]> = self.nodes.clone().into();
+        for file in files {
+            if !kumite_fs::exists(&file) {
+                bail!("{} is not there", file.display());
+            }
+            let name = file.file_stem().and_then(|n| n.to_str()).unwrap_or_default().to_string();
+            self.clip_index.insert(name.clone(), self.clips.len());
+            let nodes = nodes.clone();
+            self.clips.push(LazyClip::new(move || {
+                let read = || -> Result<Clip> {
+                    let donor = unpanic(|| Self::parse_glb(&kumite_fs::read(&file)?, true))?;
+                    Ok(Onto::new(&nodes, &donor.nodes).clip(donor.clips.first().context("no clip")?))
+                };
+                read().unwrap_or_else(|e| {
+                    log::warn!("{}: {e:#}", file.display());
+                    Clip::still(&name, nodes.len())
+                })
+            }));
         }
         Ok(())
     }
@@ -379,6 +494,7 @@ impl Character {
                 angles: c.angles.clone(),
                 channels: c.channels.clone(),
             })
+            .map(LazyClip::from)
             .collect();
         self.clip_index = donor.clip_index.clone();
     }
@@ -455,7 +571,7 @@ impl Character {
                 translations[root] = Some(t.iter().map(|p| *p / 1000.0 * size).collect());
             }
             self.clip_index.insert(c.name.clone(), self.clips.len());
-            self.clips.push(Clip { name: c.name.clone(), frames: c.frames, rotations, translations, scales: vec![None; self.nodes.len()], angles: Vec::new(), channels: Vec::new() });
+            self.clips.push(Clip { name: c.name.clone(), frames: c.frames, rotations, translations, scales: vec![None; self.nodes.len()], angles: Vec::new(), channels: Vec::new() }.into());
         }
         Ok(())
     }
@@ -598,7 +714,8 @@ impl Character {
             }
             clips.push(clip);
         }
-        let clip_index = clips.iter().enumerate().map(|(i, c)| (c.name.clone(), i)).collect();
+        let clip_index = clips.iter().enumerate().map(|(i, c): (usize, &Clip)| (c.name.clone(), i)).collect();
+        let clips = clips.into_iter().map(LazyClip::from).collect();
         let mut order = Vec::new();
         let mut placed = vec![false; nodes.len()];
         while order.len() < nodes.len() {
@@ -824,29 +941,13 @@ impl Character {
     }
 
     /// `donor`'s clips on this skeleton, as [`Character::with_clips_of`] takes them.
-    fn clips_of(&self, donor: &Character) -> Vec<Clip> {
-        let from: Vec<Option<usize>> = self.nodes.iter().map(|n| donor.nodes.iter().position(|o| o.name == n.name).filter(|_| !n.name.starts_with("bone_"))).collect();
-        let leg = |c: &Character| c.nodes.iter().filter(|n| n.name == "shin_A" || n.name == "foot_A").map(|n| n.translation.length()).sum::<f32>();
-        let size = if leg(donor) > 0.0 && leg(self) > 0.0 { leg(self) / leg(donor) } else { 1.0 };
-        donor
-            .clips
-            .iter()
-            .map(|c| Clip {
-                name: c.name.clone(),
-                frames: c.frames,
-                rotations: from.iter().map(|j| j.and_then(|j| c.rotations.get(j)?.clone())).collect(),
-                translations: self
-                    .nodes
-                    .iter()
-                    .zip(&from)
-                    // (the root's scaled to this skeleton; another node's, a scene's face, as it is)
-                    .map(|(n, j)| Some(c.translations.get((*j)?)?.as_ref()?.iter().map(|t| if n.parent.is_none() { *t * size } else { *t }).collect()))
-                    .collect(),
-                scales: from.iter().map(|j| j.and_then(|j| c.scales.get(j)?.clone())).collect(),
-                angles: c.angles.clone(),
-                channels: c.channels.clone(),
-            })
-            .collect()
+    fn clips_of(&self, donor: &Character) -> Vec<LazyClip> {
+        let onto = Arc::new(Onto::new(&self.nodes, &donor.nodes));
+        let one = |c: &LazyClip| {
+            let (onto, c) = (onto.clone(), c.clone());
+            LazyClip::new(move || onto.clip(&c))
+        };
+        donor.clips.iter().map(one).collect()
     }
 
     /// Skinning matrices (joint world × inverse bind) for a node pose, with a placement transform applied.
