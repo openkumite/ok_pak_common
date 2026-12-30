@@ -418,6 +418,64 @@ pub struct Character {
 /// A converted Tekken 4 bone's parent, displacement and bind rotation.
 pub type T4Bone = (Option<usize>, [f32; 3], [[f32; 3]; 3]);
 
+/// Tekken 4's later passes over the same triangles (a blended coat on a reflecting one, decals), which its converter
+/// writes as opaque ones 0.4 mm further out: taken out of `indices`, to be blended over the first. A part that lies
+/// under other parts all over is their reflection, a picture of a ball: its own coordinates mean nothing.
+fn overlays(vertices: &mut [SkinVertex], indices: &mut Vec<u32>, prims: &[[usize; 4]], size: [f32; 2]) -> Vec<u32> {
+    let part = |at: usize| prims.iter().position(|&[_, list, start, n]| list == 0 && (start..start + n).contains(&at));
+    let key = |t: &[u32; 3], vertices: &[SkinVertex], lift: f32, by: f32| {
+        let mut k = t.map(|i| {
+            let v = &vertices[i as usize];
+            std::array::from_fn::<i32, 3, _>(|a| ((v.pos[a] - v.normal[a] * lift + by) * 5.).round() as i32)
+        });
+        k.sort_unstable();
+        k
+    };
+    let triangles = indices.as_chunks::<3>().0.to_vec();
+    let mut under: HashMap<_, Vec<usize>> = HashMap::new();
+    for (i, t) in triangles.iter().enumerate() {
+        under.entry(key(t, vertices, 0., 0.)).or_default().push(i);
+    }
+    // (a corner at the edge of a cell of the grid can round to either side)
+    let base = |i: usize| (1..4).flat_map(|n| [0., 0.02, -0.02].map(|by| (n, by))).find_map(|(n, by)| under.get(&key(&triangles[i], vertices, 0.4 * n as f32, by))?.iter().copied().find(|&b| b != i));
+    let mut covered = vec![std::collections::HashSet::new(); prims.len()];
+    let (mut over, mut rest) = (Vec::new(), Vec::new());
+    for (i, t) in triangles.iter().enumerate() {
+        let Some(b) = base(i) else {
+            rest.extend(t);
+            continue;
+        };
+        over.extend(t);
+        if let (Some(own), Some(below)) = (part(3 * i), part(3 * b))
+            && own != below
+        {
+            covered[below].insert(b);
+        }
+    }
+    for (&[_, _, start, n], covered) in prims.iter().zip(&covered) {
+        if covered.len() * 20 < n / 3 * 17 || covered.is_empty() {
+            continue;
+        }
+        let own: std::collections::BTreeSet<usize> = indices[start..start + n].iter().map(|&i| i as usize).collect();
+        let [mut low, mut high] = [[f32::MAX; 2], [f32::MIN; 2]];
+        for v in own.iter().map(|&i| vertices[i].uv) {
+            (low, high) = (std::array::from_fn(|a| low[a].min(v[a])), std::array::from_fn(|a| high[a].max(v[a])));
+        }
+        // (the picture may be laid out twice side by side)
+        let tall = (high[1] - low[1]) * size[1];
+        let wide = ((high[0] - low[0]) * size[0]).min(tall);
+        for i in own {
+            let [x, y, z] = vertices[i].normal;
+            // shortcut: the ball's middle faces front, back and both sides whatever the camera sees, the engine's
+            // moving reflections (`look` 2) once every scene has PS2 lights
+            let at = [0.5 + x * z * 0.96, 0.5 - y * 0.48];
+            vertices[i].uv = [low[0] + at[0] * wide / size[0], low[1] + at[1] * tall / size[1]];
+        }
+    }
+    *indices = rest;
+    over
+}
+
 impl Character {
     /// A model's file bones (nodes `bone_NNN`): the file bone each hangs on, its place there (mm) and its bind turn (rows).
     pub fn t4_skeleton(&self) -> Vec<T4Bone> {
@@ -655,6 +713,11 @@ impl Character {
         }
         if part_lights.len() != prims.len() {
             part_lights.clear();
+        }
+        if doc.as_json().asset.generator.as_deref() == Some("t4conv")
+            && let Some(picture) = images.first()
+        {
+            blended[2].extend(overlays(&mut vertices, &mut indices, &prims, [picture.width as f32, picture.height as f32]));
         }
         let blend_from = indices.len();
         let layers = [blend_from + blended[0].len(), blend_from + blended[0].len() + blended[1].len()];
@@ -2625,4 +2688,16 @@ mod tests {
             assert_eq!(k, Some(0.0), "a solid mesh of the crate before the eye");
         }
     }
+}
+
+#[test]
+fn a_later_pass_is_blended_over_its_reflection() {
+    let at = |x: f32, y: f32, z: f32| SkinVertex { pos: [x, y, z], uv: [x / 100., y / 100.], normal: [0., 0., 1.], ..Default::default() };
+    let corners = [(0., 0.), (100., 0.), (0., 100.)];
+    let mut vertices: Vec<_> = corners.iter().map(|c| at(c.0, c.1, 0.)).chain(corners.iter().map(|c| at(c.0, c.1, 0.4))).chain(corners.iter().map(|c| at(c.0, c.1, 9.))).collect();
+    let mut indices: Vec<u32> = (0..9).collect();
+    let over = overlays(&mut vertices, &mut indices, &[[0, 0, 0, 3], [0, 0, 3, 6]], [64., 64.]);
+    assert_eq!((over, indices), (vec![3, 4, 5], vec![0, 1, 2, 6, 7, 8]));
+    // the ball's middle faces the front; the pass over it and the part apart keep their own coordinates
+    assert!(vertices[..3].iter().all(|v| v.uv == [0.5; 2]) && vertices[4].uv == [1., 0.] && vertices[7].uv == [1., 0.]);
 }

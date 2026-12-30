@@ -164,6 +164,21 @@ impl Rig {
         self.retarget(source, pose, Transfer::Arms)
     }
 
+    /// Rest poses differ (arms down in BR2, extended in VF4): what brings a limb of this one to where `source` rests
+    /// it, before any motion, so that neither its roll nor the hand's angle to the forearm changes.
+    fn rest_swing(&self, source: &Self, align: Quat, joint: Option<Joint>) -> Quat {
+        let joint = match joint {
+            Some(Joint::HandL) => Some(Joint::ElbowL),
+            Some(Joint::HandR) => Some(Joint::ElbowR),
+            j => j,
+        };
+        let along = |rig: &Self| {
+            let at = |j| Some(rig.bind[rig.slot(j)?].w_axis.truncate());
+            (at(joint?.distal()?)? - at(joint?)?).try_normalize()
+        };
+        along(self).zip(along(source)).map_or(Quat::IDENTITY, |(own, theirs)| Quat::from_rotation_arc(align * own, theirs))
+    }
+
     fn retarget(&self, source: &Self, pose: &[Mat4], transfer: Transfer) -> Vec<Mat4> {
         let Some(hip) = source.slot(Joint::Hips).filter(|i| *i < pose.len()) else { return Vec::new() };
         let Some(target_hip) = self.slot(Joint::Hips) else { return Vec::new() };
@@ -187,11 +202,11 @@ impl Rig {
                 rot = if transfer == Transfer::Arms && matches!(joint, Some(ArmL | ArmR | ElbowL | ElbowR | HandL | HandR)) {
                     rotation(pose[k])
                 } else {
-                    rotation(pose[k]) * rotation(source.bind[k]).inverse() * align * rotation(self.bind[i])
+                    let rest = if transfer == Transfer::Limbs { self.rest_swing(source, align, joint) } else { Quat::IDENTITY };
+                    rotation(pose[k]) * rotation(source.bind[k]).inverse() * rest * align * rotation(self.bind[i])
                 };
-                // Rest poses differ (arms down in BR2, extended in VF4).
-                // Keep the original twist, then swing the receiving bone
-                // towards the authored endpoint without stretching it.
+                // Swing the receiving bone the rest of the way to the
+                // authored endpoint without stretching it.
                 if transfer != Transfer::Bind
                     && let Some(end) = joint.and_then(Joint::distal)
                     && let Some(tip) = self.slot(end)
@@ -264,6 +279,33 @@ mod tests {
             pose[3] = pose[2] * Mat4::from_translation(Vec3::X * 0.25) * Mat4::from_rotation_x(degrees.to_radians());
             let mapped = target.map_arms(&source, &pose);
             assert!(mapped[3].abs_diff_eq(pose[3], 0.00001));
+        }
+    }
+
+    #[test]
+    fn a_hanging_arm_takes_an_extended_ones_roll_and_keeps_its_hand_straight() {
+        use Joint::*;
+        let rig = |arm: Quat| Rig {
+            slots: Default::default(),
+            order: vec![0, 1, 2, 3, 4],
+            bind: [Vec3::ZERO, Vec3::Y, Vec3::X * 0.2, Vec3::X * 0.2 + arm * Vec3::X * 0.3, Vec3::X * 0.2 + arm * Vec3::X * 0.6]
+                .into_iter()
+                .enumerate()
+                .map(|(i, at)| Mat4::from_rotation_translation(if i > 1 { arm } else { Quat::IDENTITY }, at))
+                .collect(),
+            parent: vec![None, Some(0), Some(0), Some(2), Some(3)],
+            kind: vec![Some(Hips), Some(Head), Some(ArmL), Some(ElbowL), Some(HandL)],
+            units: 1.,
+            torso_driver: None,
+        };
+        let (source, target) = (rig(Quat::IDENTITY), rig(Quat::from_rotation_z(-std::f32::consts::FRAC_PI_2)));
+        for turn in [Quat::from_rotation_y(-1.5), Quat::from_rotation_z(1.2), Quat::from_rotation_x(0.8)] {
+            let about = Mat4::from_translation(Vec3::X * 0.2) * Mat4::from_quat(turn) * Mat4::from_translation(Vec3::X * -0.2);
+            let pose: Vec<_> = source.bind.iter().enumerate().map(|(i, m)| if i > 1 { about * *m } else { *m }).collect();
+            let mapped = target.map_limbs(&source, &pose);
+            for i in 2..5 {
+                assert!(mapped[i].abs_diff_eq(pose[i], 1e-4), "bone {i}: {:?} {:?}", mapped[i], pose[i]);
+            }
         }
     }
 }
